@@ -118,7 +118,9 @@ def evaluate_config_a(
 
                 # Check if the query satisfied rules
                 if rules:
-                    audit = rule_auditor.audit(sql, rules=rules)
+                    audit = rule_auditor.audit(
+                        sql, rules=rules, context={"reference_date": "2025-03-31"}
+                    )
                     is_compliant = audit.is_compliant
                     if is_compliant:
                         metrics.rule_compliant_count += 1
@@ -216,7 +218,9 @@ def evaluate_config_b(
                         metrics.correct_executions += 1
 
                     if rules:
-                        audit = rule_auditor.audit(sql, rules=rules)
+                        audit = rule_auditor.audit(
+                            sql, rules=rules, context={"reference_date": "2025-03-31"}
+                        )
                         is_compliant = audit.is_compliant
                         if is_compliant:
                             metrics.rule_compliant_count += 1
@@ -293,7 +297,8 @@ def evaluate_config_c(
                 pipeline.generator.backend.set_response(f"revised:{question}", candidates_rev[qid])
 
         t0 = time.perf_counter()
-        res = pipeline.run(question, max_revisions=1)
+        bench_ctx: Dict[str, Any] = {"reference_date": "2025-03-31"}
+        res = pipeline.run(question, context=dict(bench_ctx), max_revisions=1)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         metrics.total_latency_ms += elapsed_ms
 
@@ -316,7 +321,9 @@ def evaluate_config_c(
             if bool(rule_ids) or cat in ("metric_query", "rule_trap"):
                 rules = [pipeline.bundle.get(r) for r in rule_ids if pipeline.bundle.get(r)]
                 if rules and res.final_sql:
-                    ctx = {"fiscal_year": 2024} if "2024" in question else {}
+                    ctx: Dict[str, Any] = {"reference_date": "2025-03-31"}
+                    if "2024" in question:
+                        ctx["fiscal_year"] = 2024
                     audit = pipeline.rule_auditor.audit(res.final_sql, rules=rules, context=ctx)
                     is_compliant = audit.is_compliant
                 else:

@@ -129,7 +129,7 @@ def test_audit_passes_valid_active_customer(auditor, bundle):
         WHERE o.status = 'completed'
           AND o.order_date >= '2025-01-01';
     """
-    res = auditor.audit(sql, rules=rules)
+    res = auditor.audit(sql, rules=rules, context={"reference_date": "2025-03-15"})
     assert res.status == AuditStatus.PASS
     assert res.is_compliant is True
 
@@ -239,6 +239,209 @@ def test_audit_where_join_guarded_by_not_fails(auditor, bundle):
     res = auditor.audit(sql, rules=rules, context={"fiscal_year": 2024})
     assert res.status == AuditStatus.FAIL
     assert any(v.violation_type == "MISSING_JOIN" for v in res.violations)
+
+
+# --- Scope-Aware Policy Bypass & Fiscal Year Boundary Tests ---
+
+
+def test_audit_fails_exists_subquery_filter_bypass(auditor, bundle):
+    rules = [bundle.get("metric.departmental_spend"), bundle.get("policy.fiscal_year")]
+    sql = """
+        SELECT d.name, SUM(e.amount)
+        FROM departments d
+        JOIN expenses e ON d.id = e.department_id
+        WHERE EXISTS (SELECT 1 FROM expenses e2 WHERE e2.status = 'approved')
+          AND e.expense_date BETWEEN '2025-01-01' AND '2025-12-31'
+        GROUP BY d.name;
+    """
+    res = auditor.audit(sql, rules=rules, context={"fiscal_year": 2025})
+    assert res.status == AuditStatus.FAIL
+    assert any(v.violation_type == "MISSING_FILTER" for v in res.violations)
+
+
+def test_audit_fails_or_tautology_filter_bypass(auditor, bundle):
+    rules = [bundle.get("metric.departmental_spend"), bundle.get("policy.fiscal_year")]
+    sql = """
+        SELECT d.name, SUM(e.amount)
+        FROM departments d
+        JOIN expenses e ON d.id = e.department_id
+        WHERE (e.status = 'approved' OR 1 = 1)
+          AND e.expense_date BETWEEN '2025-01-01' AND '2025-12-31'
+        GROUP BY d.name;
+    """
+    res = auditor.audit(sql, rules=rules, context={"fiscal_year": 2025})
+    assert res.status == AuditStatus.FAIL
+    assert any(v.violation_type == "MISSING_FILTER" for v in res.violations)
+
+
+def test_audit_fails_left_join_on_filter_bypass(auditor, bundle):
+    rules = [bundle.get("metric.departmental_spend"), bundle.get("policy.fiscal_year")]
+    sql = """
+        SELECT d.name, SUM(e.amount)
+        FROM departments d
+        LEFT JOIN expenses e
+          ON d.id = e.department_id
+         AND e.status = 'approved'
+         AND e.expense_date BETWEEN '2025-01-01' AND '2025-12-31'
+        GROUP BY d.name;
+    """
+    res = auditor.audit(sql, rules=rules, context={"fiscal_year": 2025})
+    assert res.status == AuditStatus.FAIL
+    types = {v.violation_type for v in res.violations}
+    assert "MISSING_FILTER" in types
+    assert "MISSING_DATE_BOUNDS" in types
+
+
+def test_audit_fails_union_all_missing_filter_in_one_branch(auditor, bundle):
+    rules = [bundle.get("metric.departmental_spend"), bundle.get("policy.fiscal_year")]
+    sql = """
+        SELECT d.name, e.amount
+        FROM departments d
+        JOIN expenses e ON d.id = e.department_id
+        WHERE e.status = 'approved'
+          AND e.expense_date BETWEEN '2025-01-01' AND '2025-12-31'
+        UNION ALL
+        SELECT d.name, e2.amount
+        FROM departments d
+        JOIN expenses e2 ON d.id = e2.department_id
+        WHERE e2.expense_date BETWEEN '2025-01-01' AND '2025-12-31';
+    """
+    res = auditor.audit(sql, rules=rules, context={"fiscal_year": 2025})
+    assert res.status == AuditStatus.FAIL
+    assert any(v.violation_type == "MISSING_FILTER" for v in res.violations)
+
+
+@pytest.mark.parametrize(
+    "bad_date_clause",
+    [
+        "e.expense_date >= '2000-01-01'",
+        "e.expense_date BETWEEN '2025-06-01' AND '2025-06-02'",
+        "e.expense_date BETWEEN '2025-06-01' AND '2025-12-31'",
+    ],
+)
+def test_audit_fails_loose_or_narrow_fiscal_year_dates(auditor, bundle, bad_date_clause):
+    rules = [bundle.get("metric.departmental_spend"), bundle.get("policy.fiscal_year")]
+    sql = f"""
+        SELECT d.name, SUM(e.amount)
+        FROM departments d
+        JOIN expenses e ON d.id = e.department_id
+        WHERE e.status = 'approved'
+          AND {bad_date_clause}
+        GROUP BY d.name;
+    """
+    res = auditor.audit(sql, rules=rules, context={"fiscal_year": 2025})
+    assert res.status == AuditStatus.FAIL
+    assert any(v.violation_type == "MISSING_DATE_BOUNDS" for v in res.violations)
+
+
+def test_audit_passes_direct_where_status_approved(auditor, bundle):
+    rules = [bundle.get("metric.departmental_spend"), bundle.get("policy.fiscal_year")]
+    sql = """
+        SELECT d.name, SUM(e.amount)
+        FROM departments d
+        JOIN expenses e ON d.id = e.department_id
+        WHERE status = 'approved'
+          AND e.expense_date BETWEEN '2025-01-01' AND '2025-12-31'
+        GROUP BY d.name;
+    """
+    res = auditor.audit(sql, rules=rules, context={"fiscal_year": 2025})
+    assert res.status == AuditStatus.PASS
+    assert res.is_compliant is True
+
+
+def test_audit_passes_cte_filtering_expenses_before_outer_aggregation(auditor, bundle):
+    rules = [bundle.get("metric.departmental_spend"), bundle.get("policy.fiscal_year")]
+    sql = """
+        WITH approved_2025 AS (
+            SELECT department_id, amount
+            FROM expenses
+            WHERE status = 'approved'
+              AND expense_date BETWEEN '2025-01-01' AND '2025-12-31'
+        )
+        SELECT d.name, SUM(a.amount) AS total_spend
+        FROM departments d
+        JOIN approved_2025 a ON d.id = a.department_id
+        GROUP BY d.name;
+    """
+    res = auditor.audit(sql, rules=rules, context={"fiscal_year": 2025})
+    assert res.status == AuditStatus.PASS
+    assert res.is_compliant is True
+
+
+@pytest.mark.parametrize(
+    "valid_date_clause",
+    [
+        "e.expense_date BETWEEN '2025-01-01' AND '2025-12-31'",
+        "e.expense_date >= '2025-01-01' AND e.expense_date <= '2025-12-31'",
+        "e.expense_date >= '2025-01-01' AND e.expense_date < '2026-01-01'",
+    ],
+)
+def test_audit_passes_valid_fy2025_date_formats(auditor, bundle, valid_date_clause):
+    rules = [bundle.get("metric.departmental_spend"), bundle.get("policy.fiscal_year")]
+    sql = f"""
+        SELECT d.name, SUM(e.amount)
+        FROM departments d
+        JOIN expenses e ON d.id = e.department_id
+        WHERE e.status = 'approved'
+          AND {valid_date_clause}
+        GROUP BY d.name;
+    """
+    res = auditor.audit(sql, rules=rules, context={"fiscal_year": 2025})
+    assert res.status == AuditStatus.PASS
+    assert res.is_compliant is True
+
+
+# --- Relative Date Window Bypass Tests ---
+
+
+@pytest.mark.parametrize(
+    "bad_rel_date_clause",
+    [
+        "o.order_date >= '2000-01-01'",
+        "'2000-01-01' <= o.order_date",
+        "o.order_date >= date('now', '-365 days')",
+        "strftime('%Y', o.order_date) = '2025'",
+    ],
+)
+def test_audit_fails_relative_date_window_bypass(auditor, bundle, bad_rel_date_clause):
+    active_rule = bundle.get("metric.active_customer")
+    assert active_rule is not None
+    sql = f"""
+        SELECT count(DISTINCT c.id)
+        FROM customers c
+        JOIN orders o ON c.id = o.customer_id
+        WHERE o.status = 'completed'
+          AND {bad_rel_date_clause};
+    """
+    res = auditor.audit(sql, rules=[active_rule], context={"reference_date": "2025-03-15"})
+    assert res.status == AuditStatus.FAIL
+    assert any(v.violation_type == "MISSING_DATE_BOUNDS" for v in res.violations)
+
+
+@pytest.mark.parametrize(
+    "valid_rel_date_clause",
+    [
+        "o.order_date >= '2025-01-01'",
+        "'2025-01-01' <= o.order_date",
+        "o.order_date >= date('now', '-90 days')",
+        "o.order_date >= datetime('now', '-90 days')",
+    ],
+)
+def test_audit_passes_valid_relative_date_window(auditor, bundle, valid_rel_date_clause):
+    active_rule = bundle.get("metric.active_customer")
+    assert active_rule is not None
+    sql = f"""
+        SELECT count(DISTINCT c.id)
+        FROM customers c
+        JOIN orders o ON c.id = o.customer_id
+        WHERE o.status = 'completed'
+          AND {valid_rel_date_clause};
+    """
+    res = auditor.audit(sql, rules=[active_rule], context={"reference_date": "2025-03-15"})
+    assert res.status == AuditStatus.PASS
+    assert res.is_compliant is True
+
+
 
 
 

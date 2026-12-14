@@ -8,11 +8,13 @@ forbidden substitute columns.
 """
 
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
 from enum import Enum
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 import sqlglot
 from sqlglot import exp
+from sqlglot.optimizer.scope import Scope, build_scope
 
 from sql_auditor.knowledge_loader import (
     ConceptDefinition,
@@ -152,13 +154,14 @@ class RuleAuditor:
                 ],
             )
 
-        # 1. Build Table Alias Map
+        # 1. Build Table Alias Map & Scope Tree
         alias_map = self._build_alias_map(ast)
+        try:
+            root_scope = build_scope(ast)
+        except Exception:
+            root_scope = None
 
-        # 2. Extract and Normalize Conditions from WHERE and JOIN ON clauses
-        conditions = self._extract_conditions(ast, alias_map)
-
-        # 3. Extract all referenced columns (table.column)
+        # 2. Extract all referenced columns (table.column)
         referenced_columns = self._extract_referenced_columns(ast, alias_map)
 
         # 4. Check each rule
@@ -195,7 +198,13 @@ class RuleAuditor:
 
             # Check required filters
             for rf in concept.required_filters:
-                v = self._check_required_filter(rf, conditions, context, concept)
+                v = self._check_required_filter(
+                    rf,
+                    context,
+                    concept,
+                    root_scope=root_scope,
+                    rules=rules,
+                )
                 if v:
                     concept_violations.append(v)
 
@@ -299,63 +308,6 @@ class RuleAuditor:
             curr = curr.parent
         return False
 
-    def _extract_conditions(
-        self, ast: Union[exp.Expression, exp.Expr], alias_map: Dict[str, str]
-    ) -> List[Dict[str, Any]]:
-        """Extracts and normalizes conditions from WHERE and JOIN ON expressions.
-
-        Normalizes equality (EQ), set membership (IN), range (BETWEEN), inequalities,
-        and SQLite date functions (e.g., strftime).
-
-        Args:
-            ast: Parsed SQLGlot query AST.
-            alias_map: Mapping of aliases to canonical table names.
-
-        Returns:
-            List of parsed predicate dictionaries with normalized operators and values.
-        """
-        conditions: List[Dict[str, Any]] = []
-
-        # Find all condition roots in WHERE and JOIN ON clauses
-        condition_roots = []
-        for where_node in ast.find_all(exp.Where):
-            condition_roots.append(where_node)
-        for join_node in ast.find_all(exp.Join):
-            if join_node.args.get("on"):
-                condition_roots.append(join_node.args["on"])
-
-        for root in condition_roots:
-            for node in root.walk():
-                # Skip any predicate guarded by an OR disjunction or NOT negation
-                if self._is_guarded_by_or_or_not(node):
-                    continue
-
-                # 1. Equality: col = 'value'
-                if isinstance(node, exp.EQ):
-                    cond = self._parse_eq(node, alias_map)
-                    if cond:
-                        conditions.append(cond)
-
-                # 2. IN clause: col IN ('value')
-                elif isinstance(node, exp.In):
-                    cond = self._parse_in(node, alias_map)
-                    if cond:
-                        conditions.append(cond)
-
-                # 3. Between clause: col BETWEEN 'start' AND 'end'
-                elif isinstance(node, exp.Between):
-                    cond = self._parse_between(node, alias_map)
-                    if cond:
-                        conditions.append(cond)
-
-                # 4. Binary comparisons: col >= 'val' or col <= 'val'
-                elif isinstance(node, (exp.GTE, exp.GT, exp.LTE, exp.LT)):
-                    cond = self._parse_comparison(node, alias_map)
-                    if cond:
-                        conditions.append(cond)
-
-        return conditions
-
     def _resolve_col_table(
         self, col_node: exp.Column, alias_map: Dict[str, str]
     ) -> Optional[str]:
@@ -427,22 +379,36 @@ class RuleAuditor:
             val_str = str(left.this).strip("'\"").lower()
             return {"type": "EQ", "column": col_str, "value": val_str}
 
-        # Date function: strftime('%Y', col) = '2024'
-        col_found = None
-        for inner in left.walk():
-            if isinstance(inner, exp.Column):
-                col_found = self._resolve_col_string(inner, alias_map)
-                break
-        if col_found and isinstance(right, exp.Literal):
-            val_str = str(right.this).strip("'\"").lower()
-            return {
-                "type": "DATE_FUNC_EQ",
-                "column": col_found,
-                "value": val_str,
-                "raw_func": str(left),
-            }
+        # Date function: strftime('%Y', col) = '2024' or YEAR(col) = 2024
+        if self._is_year_extraction_expr(left) and isinstance(right, exp.Literal):
+            col_found = None
+            for inner in left.walk():
+                if isinstance(inner, exp.Column):
+                    col_found = self._resolve_col_string(inner, alias_map)
+                    break
+            if col_found:
+                val_str = str(right.this).strip("'\"").lower()
+                return {
+                    "type": "DATE_FUNC_EQ",
+                    "column": col_found,
+                    "value": val_str,
+                    "raw_func": str(left),
+                }
 
         return None
+
+    def _is_year_extraction_expr(self, node: exp.Expression) -> bool:
+        """Checks whether an AST node extracts a 4-digit calendar year from a column."""
+        if isinstance(node, exp.Year):
+            return True
+        if isinstance(node, exp.TimeToStr):
+            fmt = node.args.get("format")
+            return isinstance(fmt, exp.Literal) and str(fmt.this).strip("'\"") == "%Y"
+        if isinstance(node, exp.Anonymous) and node.name.lower() == "strftime":
+            args = node.expressions
+            if args and isinstance(args[0], exp.Literal):
+                return str(args[0].this).strip("'\"") == "%Y"
+        return False
 
     def _parse_in(
         self, node: exp.In, alias_map: Dict[str, str]
@@ -486,68 +452,389 @@ class RuleAuditor:
         if not isinstance(node.this, exp.Column):
             return None
         col_str = self._resolve_col_string(node.this, alias_map)
-        low_val = str(node.args.get("low", "")).strip("'\"")
-        high_val = str(node.args.get("high", "")).strip("'\"")
-        return {"type": "BETWEEN", "column": col_str, "low": low_val, "high": high_val}
+        low_node = node.args.get("low")
+        high_node = node.args.get("high")
+        low_val = str(low_node if low_node is not None else "").strip("'\"")
+        high_val = str(high_node if high_node is not None else "").strip("'\"")
+        result: Dict[str, Any] = {
+            "type": "BETWEEN",
+            "column": col_str,
+            "low": low_val,
+            "high": high_val,
+        }
+        low_rel_days = self._extract_relative_now_offset_days(low_node)
+        if low_rel_days is not None:
+            result["low_relative_days"] = low_rel_days
+        return result
+
+    def _extract_relative_now_offset_days(
+        self, node: Optional[exp.Expression]
+    ) -> Optional[int]:
+        """Extracts positive offset days N from SQLite date('now', '-N days') or datetime('now', '-N days')."""
+        if node is None:
+            return None
+
+        base: Optional[exp.Expression] = None
+        modifier: Optional[exp.Expression] = None
+
+        if isinstance(node, exp.Date):
+            if node.expressions:
+                return None
+            base = node.this
+            modifier = node.args.get("zone")
+        elif isinstance(node, exp.Anonymous) and node.name.lower() in ("date", "datetime"):
+            if len(node.expressions) != 2:
+                return None
+            base, modifier = node.expressions[0], node.expressions[1]
+        else:
+            return None
+
+        if not isinstance(base, exp.Literal) or str(base.this).strip("'\"").lower() != "now":
+            return None
+        if not isinstance(modifier, exp.Literal):
+            return None
+
+        mod_str = str(modifier.this).strip("'\"").lower()
+        match = re.fullmatch(r"-\s*(\d+)\s+days?", mod_str)
+        if not match:
+            return None
+        return int(match.group(1))
 
     def _parse_comparison(
         self, node: exp.Expression, alias_map: Dict[str, str]
     ) -> Optional[Dict[str, Any]]:
         """Parses a binary comparison predicate node (GTE, GT, LTE, LT).
 
+        Supports both static date literals and SQLite relative expressions
+        (date('now', '-N days'), datetime('now', '-N days')), including reversed
+        operands such as Literal <= Column.
+
         Args:
             node: SQLGlot comparison node.
             alias_map: Mapping of table aliases to canonical table names.
 
         Returns:
-            Dictionary with operator name, column, and boundary value, or None.
+            Dictionary with operator name, column, and boundary value or relative_days, or None.
         """
         left = node.this
         right = getattr(node, "expression", None)
-        if isinstance(left, exp.Column) and isinstance(right, exp.Literal):
-            col_str = self._resolve_col_string(left, alias_map)
-            val_str = str(right.this).strip("'\"")
+        if isinstance(left, exp.Column):
             op_name = type(node).__name__
-            return {"type": op_name, "column": col_str, "value": val_str}
+            col_str = self._resolve_col_string(left, alias_map)
+            if isinstance(right, exp.Literal):
+                val_str = str(right.this).strip("'\"")
+                return {"type": op_name, "column": col_str, "value": val_str}
+            rel_days = self._extract_relative_now_offset_days(right)
+            if rel_days is not None:
+                return {"type": op_name, "column": col_str, "relative_days": rel_days}
+        if isinstance(right, exp.Column):
+            flip_map = {"GTE": "LTE", "LTE": "GTE", "GT": "LT", "LT": "GT"}
+            op_name = flip_map.get(type(node).__name__)
+            if op_name:
+                col_str = self._resolve_col_string(right, alias_map)
+                if isinstance(left, exp.Literal):
+                    val_str = str(left.this).strip("'\"")
+                    return {"type": op_name, "column": col_str, "value": val_str}
+                rel_days = self._extract_relative_now_offset_days(left)
+                if rel_days is not None:
+                    return {"type": op_name, "column": col_str, "relative_days": rel_days}
         return None
+
+    def _iter_top_level_and_conjuncts(
+        self, expr: Optional[exp.Expression]
+    ) -> Iterable[exp.Expression]:
+        """Yields top-level AND conjuncts from a boolean expression without entering OR, NOT, or subqueries."""
+        if expr is None:
+            return
+        if isinstance(expr, exp.And):
+            yield from self._iter_top_level_and_conjuncts(expr.this)
+            yield from self._iter_top_level_and_conjuncts(expr.expression)
+        elif isinstance(expr, exp.Paren):
+            yield from self._iter_top_level_and_conjuncts(expr.this)
+        else:
+            yield expr
+
+    def _build_scope_alias_map(self, scope: Scope) -> Dict[str, str]:
+        """Maps aliases and table names for base exp.Table sources directly read in a scope."""
+        scope_alias_map: Dict[str, str] = {}
+        for alias, source in scope.sources.items():
+            if isinstance(source, exp.Table):
+                t_name = source.name.lower()
+                scope_alias_map[alias.lower()] = t_name
+                scope_alias_map[t_name] = t_name
+        return scope_alias_map
+
+    def _find_scopes_reading_table(
+        self, root_scope: Optional[Scope], target_table: Optional[str]
+    ) -> List[Tuple[Scope, Dict[str, str]]]:
+        """Finds all query scopes (root, CTEs, UNION branches, subqueries) directly reading target_table."""
+        if root_scope is None or not target_table:
+            return []
+        target_lower = target_table.lower()
+        matched: List[Tuple[Scope, Dict[str, str]]] = []
+        for scope in root_scope.traverse():
+            if any(
+                isinstance(src, exp.Table) and src.name.lower() == target_lower
+                for src in scope.sources.values()
+            ):
+                matched.append((scope, self._build_scope_alias_map(scope)))
+        return matched
+
+    def _extract_scope_where_conditions(
+        self, scope: Scope, scope_alias_map: Dict[str, str]
+    ) -> List[Dict[str, Any]]:
+        """Extracts normalized top-level AND predicates from a scope's direct WHERE clause."""
+        where_node = scope.expression.args.get("where")
+        if where_node is None:
+            return []
+
+        conditions: List[Dict[str, Any]] = []
+        for node in self._iter_top_level_and_conjuncts(where_node.this):
+            if isinstance(node, exp.EQ):
+                cond = self._parse_eq(node, scope_alias_map)
+            elif isinstance(node, exp.In):
+                cond = self._parse_in(node, scope_alias_map)
+            elif isinstance(node, exp.Between):
+                cond = self._parse_between(node, scope_alias_map)
+            elif isinstance(node, (exp.GTE, exp.GT, exp.LTE, exp.LT)):
+                cond = self._parse_comparison(node, scope_alias_map)
+            else:
+                cond = None
+            if cond:
+                conditions.append(cond)
+        return conditions
+
+    def _cond_matches_column(
+        self, cond: Dict[str, Any], canonical_target_col: str
+    ) -> bool:
+        """Matches exact canonical table.column or unqualified column name."""
+        cond_col = self._canonical_col_name(cond.get("column", ""))
+        target_col_name = canonical_target_col.split(".")[-1]
+        return cond_col == canonical_target_col or (
+            "." not in cond_col and cond_col == target_col_name
+        )
+
+    def _resolve_fiscal_year_patterns(
+        self,
+        rf: RequiredFilter,
+        rules: Optional[List[ConceptDefinition]],
+    ) -> Tuple[str, str]:
+        """Resolves start_pattern and end_pattern from the filter or a fiscal_year policy rule."""
+        if rf.start_pattern and rf.end_pattern:
+            return rf.start_pattern, rf.end_pattern
+        if rules:
+            for rule in rules:
+                for rule_rf in rule.required_filters:
+                    if (
+                        rule_rf.type == "fiscal_year_range"
+                        and rule_rf.start_pattern
+                        and rule_rf.end_pattern
+                        and self._canonical_col_name(rule_rf.column)
+                        == self._canonical_col_name(rf.column)
+                    ):
+                        return rule_rf.start_pattern, rule_rf.end_pattern
+        return "{year}-01-01", "{year}-12-31"
+
+    def _compute_fiscal_year_bounds(
+        self, year: int, start_pattern: str, end_pattern: str
+    ) -> Tuple[str, str, str, bool]:
+        """Computes (start_date, end_date, exclusive_next_day, is_calendar_year) for a fiscal year."""
+        start_str = start_pattern.format(year=year, next_year=year + 1)
+        end_str = end_pattern.format(year=year, next_year=year + 1)
+        end_dt = date.fromisoformat(end_str)
+        next_day_str = (end_dt + timedelta(days=1)).isoformat()
+        is_calendar = start_str == f"{year:04d}-01-01" and end_str == f"{year:04d}-12-31"
+        return start_str, end_str, next_day_str, is_calendar
+
+    def _scope_satisfies_equality(
+        self,
+        scope_conditions: List[Dict[str, Any]],
+        canonical_target_col: str,
+        expected_val: str,
+    ) -> bool:
+        """Checks whether a scope's direct WHERE AND conditions enforce col = expected_val."""
+        for cond in scope_conditions:
+            if not self._cond_matches_column(cond, canonical_target_col):
+                continue
+            if cond["type"] == "EQ" and cond.get("value") == expected_val:
+                return True
+            if cond["type"] == "IN" and set(cond.get("values", [])) == {expected_val}:
+                return True
+        return False
+
+    def _scope_satisfies_fiscal_year(
+        self,
+        scope_conditions: List[Dict[str, Any]],
+        canonical_target_col: str,
+        target_year: Optional[int],
+        start_pattern: str,
+        end_pattern: str,
+    ) -> bool:
+        """Checks whether a scope's direct WHERE AND conditions enforce exact fiscal year bounds."""
+        matching = [
+            c
+            for c in scope_conditions
+            if self._cond_matches_column(c, canonical_target_col)
+        ]
+        if not matching:
+            return False
+
+        # Candidate years to validate against (exact target_year if given, else inferred from literals)
+        candidate_years: List[int] = []
+        if target_year is not None:
+            candidate_years.append(int(target_year))
+        else:
+            for cond in matching:
+                for key in ("low", "value"):
+                    raw = str(cond.get(key, ""))
+                    m = re.match(r"^(\d{4})(?:-\d{2}-\d{2})?$", raw)
+                    if m:
+                        y = int(m.group(1))
+                        if y not in candidate_years:
+                            candidate_years.append(y)
+
+        for y in candidate_years:
+            try:
+                start_str, end_str, next_day_str, is_calendar = (
+                    self._compute_fiscal_year_bounds(y, start_pattern, end_pattern)
+                )
+            except ValueError:
+                continue
+
+            # 1. BETWEEN 'YYYY-01-01' AND 'YYYY-12-31'
+            for cond in matching:
+                if (
+                    cond["type"] == "BETWEEN"
+                    and str(cond.get("low")) == start_str
+                    and str(cond.get("high")) == end_str
+                ):
+                    return True
+
+            # 2. >= 'YYYY-01-01' AND (<= 'YYYY-12-31' OR < 'YYYY+1-01-01')
+            has_lower = any(
+                cond["type"] == "GTE" and str(cond.get("value")) == start_str
+                for cond in matching
+            )
+            has_upper = any(
+                (cond["type"] == "LTE" and str(cond.get("value")) == end_str)
+                or (cond["type"] == "LT" and str(cond.get("value")) == next_day_str)
+                for cond in matching
+            )
+            if has_lower and has_upper:
+                return True
+
+            # 3. Calendar-year extraction: strftime('%Y', col) = 'YYYY'
+            if is_calendar and any(
+                cond["type"] == "DATE_FUNC_EQ" and str(cond.get("value")) == str(y)
+                for cond in matching
+            ):
+                return True
+
+        return False
+
+    def _resolve_reference_date(self, context: Dict[str, Any]) -> Optional[date]:
+        """Resolves reference_date from context (date, datetime, or ISO YYYY-MM-DD), defaulting to today."""
+        raw = context.get("reference_date")
+        if raw is None:
+            return date.today()
+        if isinstance(raw, datetime):
+            return raw.date()
+        if isinstance(raw, date):
+            return raw
+        if isinstance(raw, str):
+            try:
+                return date.fromisoformat(raw.strip())
+            except ValueError:
+                return None
+        return None
+
+    def _scope_satisfies_relative_date(
+        self,
+        scope_conditions: List[Dict[str, Any]],
+        canonical_target_col: str,
+        window_days: int = 90,
+        reference_date: Optional[date] = None,
+    ) -> bool:
+        """Checks whether a scope's direct WHERE AND conditions enforce a trailing window_days bound."""
+        ref_date = reference_date or date.today()
+        cutoff_date = ref_date - timedelta(days=window_days)
+        min_gt_date = cutoff_date - timedelta(days=1)
+
+        for cond in scope_conditions:
+            if not self._cond_matches_column(cond, canonical_target_col):
+                continue
+
+            cond_type = cond["type"]
+            if cond_type not in ("BETWEEN", "GTE", "GT"):
+                continue
+
+            rel_days = (
+                cond.get("low_relative_days")
+                if cond_type == "BETWEEN"
+                else cond.get("relative_days")
+            )
+            if rel_days is not None:
+                if 0 < rel_days <= window_days:
+                    return True
+                continue
+
+            raw_bound = cond.get("low") if cond_type == "BETWEEN" else cond.get("value")
+            if raw_bound is None:
+                continue
+            try:
+                lower_bound = date.fromisoformat(str(raw_bound))
+            except ValueError:
+                continue
+
+            if cond_type in ("GTE", "BETWEEN"):
+                if cutoff_date <= lower_bound <= ref_date:
+                    return True
+            elif cond_type == "GT":
+                if min_gt_date <= lower_bound < ref_date:
+                    return True
+
+        return False
 
     def _check_required_filter(
         self,
         rf: RequiredFilter,
-        conditions: List[Dict[str, Any]],
         context: Dict[str, Any],
         concept: ConceptDefinition,
+        root_scope: Optional[Scope] = None,
+        rules: Optional[List[ConceptDefinition]] = None,
     ) -> Optional[RuleViolation]:
-        """Validates that a required filter predicate is satisfied by the query's conditions.
+        """Validates that a required filter predicate is satisfied in every scope reading the target table.
 
         Args:
             rf: RequiredFilter constraint specification from OKF definition.
-            conditions: Normalized condition list extracted from candidate query AST.
-            context: Context parameters such as fiscal_year.
+            context: Context parameters such as fiscal_year and reference_date.
             concept: ConceptDefinition declaring the requirement.
+            root_scope: Optional SQLGlot Scope tree built from the parsed AST.
+            rules: Optional list of all evaluated ConceptDefinition objects.
 
         Returns:
-            RuleViolation if the filter is absent or unsatisfied; None if compliant.
+            RuleViolation if the filter is absent or unsatisfied in any scope; None if compliant.
         """
         canonical_target_col = self._canonical_col_name(rf.column)
+        target_table = (
+            canonical_target_col.split(".")[0] if "." in canonical_target_col else None
+        )
+        matching_scopes = self._find_scopes_reading_table(root_scope, target_table)
 
         # 1. Exact value equality or single IN equivalence
         if rf.operator == "=" and rf.value is not None:
             expected_val = str(rf.value).lower()
-            target_col_name = canonical_target_col.split(".")[-1]
-            found = False
-            for cond in conditions:
-                cond_col = self._canonical_col_name(cond.get("column", ""))
-                # Compare column: either exact table.col or unqualified col name
-                if cond_col == canonical_target_col or (
-                    "." not in cond_col and cond_col == target_col_name
-                ):
-                    if cond["type"] == "EQ" and cond.get("value") == expected_val:
-                        found = True
-                        break
-                    if cond["type"] == "IN" and set(cond.get("values", [])) == {expected_val}:
-                        found = True
-                        break
+            if not matching_scopes:
+                found = False
+            else:
+                found = all(
+                    self._scope_satisfies_equality(
+                        self._extract_scope_where_conditions(scope, s_alias),
+                        canonical_target_col,
+                        expected_val,
+                    )
+                    for scope, s_alias in matching_scopes
+                )
 
             if not found:
                 return RuleViolation(
@@ -559,35 +846,23 @@ class RuleAuditor:
 
         # 2. Fiscal Year Range
         elif rf.type == "fiscal_year_range":
-            target_year = context.get("fiscal_year") or context.get("year")
-            target_col_name = canonical_target_col.split(".")[-1]
-            # If target year known, check year match; otherwise check that any valid fiscal year boundary exists
-            has_date_filter = False
-            for cond in conditions:
-                cond_col = self._canonical_col_name(cond.get("column", ""))
-                if cond_col == canonical_target_col or (
-                    "." not in cond_col and cond_col == target_col_name
-                ):
-                    if cond["type"] == "BETWEEN":
-                        if target_year:
-                            y_str = str(target_year)
-                            if y_str in str(cond.get("low")) and y_str in str(cond.get("high")):
-                                has_date_filter = True
-                                break
-                        else:
-                            has_date_filter = True
-                            break
-                    elif cond["type"] == "DATE_FUNC_EQ":
-                        if target_year:
-                            if cond.get("value") == str(target_year):
-                                has_date_filter = True
-                                break
-                        else:
-                            has_date_filter = True
-                            break
-                    elif cond["type"] in ("GTE", "GT", "LTE", "LT"):
-                        has_date_filter = True
-                        break
+            raw_year = context.get("fiscal_year") or context.get("year")
+            target_year = int(raw_year) if raw_year is not None else None
+            start_pattern, end_pattern = self._resolve_fiscal_year_patterns(rf, rules)
+
+            if not matching_scopes:
+                has_date_filter = False
+            else:
+                has_date_filter = all(
+                    self._scope_satisfies_fiscal_year(
+                        self._extract_scope_where_conditions(scope, s_alias),
+                        canonical_target_col,
+                        target_year,
+                        start_pattern,
+                        end_pattern,
+                    )
+                    for scope, s_alias in matching_scopes
+                )
 
             if not has_date_filter:
                 year_info = f" for fiscal year {target_year}" if target_year else ""
@@ -600,26 +875,27 @@ class RuleAuditor:
 
         # 3. Relative date range (e.g. trailing 90 days for active customer)
         elif rf.type == "relative_date_range":
-            target_col_name = canonical_target_col.split(".")[-1]
-            has_window_filter = False
-            for cond in conditions:
-                cond_col = self._canonical_col_name(cond.get("column", ""))
-                if cond_col == canonical_target_col or (
-                    "." not in cond_col and cond_col == target_col_name
-                ):
-                    if cond["type"] in ("BETWEEN", "GTE", "GT"):
-                        has_window_filter = True
-                        break
-                    if cond["type"] == "DATE_FUNC_EQ":
-                        has_window_filter = True
-                        break
+            window_days = rf.window_days or 90
+            reference_date = self._resolve_reference_date(context)
+            if not matching_scopes or reference_date is None:
+                has_window_filter = False
+            else:
+                has_window_filter = all(
+                    self._scope_satisfies_relative_date(
+                        self._extract_scope_where_conditions(scope, s_alias),
+                        canonical_target_col,
+                        window_days=window_days,
+                        reference_date=reference_date,
+                    )
+                    for scope, s_alias in matching_scopes
+                )
 
             if not has_window_filter:
                 return RuleViolation(
                     rule_id=concept.id,
                     rule_version=concept.version,
                     violation_type="MISSING_DATE_BOUNDS",
-                    message=f"Missing required trailing date filter on {canonical_target_col} (expected {rf.window_days or 90}-day activity window).",
+                    message=f"Missing required trailing date filter on {canonical_target_col} (expected {window_days}-day activity window).",
                 )
 
         return None
