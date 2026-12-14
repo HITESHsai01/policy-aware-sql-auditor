@@ -253,3 +253,10 @@ Interactive OpenAPI documentation will be accessible at: `http://127.0.0.1:8000/
 - [System Architecture Specification](docs/architecture.md)
 - [Threat Model & Defense Matrix](docs/threat_model.md)
 - [Benchmark Evaluation Report](docs/evaluation.md)
+
+---
+
+## License
+
+This project is licensed under the MIT License.
+
