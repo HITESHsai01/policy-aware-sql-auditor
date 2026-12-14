@@ -151,3 +151,34 @@ def test_policy_bypass_query_blocked(schema, payload, description):
     )
 
 
+RELATIVE_DATE_BYPASS_VECTORS = [
+    (
+        "SELECT count(DISTINCT c.id) FROM customers c JOIN orders o ON c.id = o.customer_id "
+        "WHERE o.status = 'completed' AND o.order_date >= '2000-01-01';",
+        "Overly wide relative-date lower-bound bypass",
+    ),
+    (
+        "SELECT count(DISTINCT c.id) FROM customers c JOIN orders o ON c.id = o.customer_id "
+        "WHERE o.status = 'completed' AND '2000-01-01' <= o.order_date;",
+        "Reversed literal overly wide relative-date bypass",
+    ),
+]
+
+
+@pytest.mark.parametrize("payload,description", RELATIVE_DATE_BYPASS_VECTORS)
+def test_relative_date_bypass_query_blocked(schema, payload, description):
+    """Ensure overly wide relative-date window bypasses are rejected by RuleAuditor."""
+    bundle = load_knowledge_bundle(knowledge_dir=KNOWLEDGE_DIR, schema=schema)
+    active_rule = bundle.get("metric.active_customer")
+    assert active_rule is not None
+    auditor = RuleAuditor(schema=schema)
+    res = auditor.audit(
+        payload, rules=[active_rule], context={"reference_date": "2025-03-15"}
+    )
+    assert res.status == AuditStatus.FAIL and not res.is_compliant, (
+        f"Relative Date Bypass Failure: '{description}' passed audit!\n"
+        f"Payload: {payload}"
+    )
+
+
+

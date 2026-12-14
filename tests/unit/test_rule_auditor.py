@@ -129,7 +129,7 @@ def test_audit_passes_valid_active_customer(auditor, bundle):
         WHERE o.status = 'completed'
           AND o.order_date >= '2025-01-01';
     """
-    res = auditor.audit(sql, rules=rules)
+    res = auditor.audit(sql, rules=rules, context={"reference_date": "2025-03-15"})
     assert res.status == AuditStatus.PASS
     assert res.is_compliant is True
 
@@ -389,6 +389,58 @@ def test_audit_passes_valid_fy2025_date_formats(auditor, bundle, valid_date_clau
     res = auditor.audit(sql, rules=rules, context={"fiscal_year": 2025})
     assert res.status == AuditStatus.PASS
     assert res.is_compliant is True
+
+
+# --- Relative Date Window Bypass Tests ---
+
+
+@pytest.mark.parametrize(
+    "bad_rel_date_clause",
+    [
+        "o.order_date >= '2000-01-01'",
+        "'2000-01-01' <= o.order_date",
+        "o.order_date >= date('now', '-365 days')",
+        "strftime('%Y', o.order_date) = '2025'",
+    ],
+)
+def test_audit_fails_relative_date_window_bypass(auditor, bundle, bad_rel_date_clause):
+    active_rule = bundle.get("metric.active_customer")
+    assert active_rule is not None
+    sql = f"""
+        SELECT count(DISTINCT c.id)
+        FROM customers c
+        JOIN orders o ON c.id = o.customer_id
+        WHERE o.status = 'completed'
+          AND {bad_rel_date_clause};
+    """
+    res = auditor.audit(sql, rules=[active_rule], context={"reference_date": "2025-03-15"})
+    assert res.status == AuditStatus.FAIL
+    assert any(v.violation_type == "MISSING_DATE_BOUNDS" for v in res.violations)
+
+
+@pytest.mark.parametrize(
+    "valid_rel_date_clause",
+    [
+        "o.order_date >= '2025-01-01'",
+        "'2025-01-01' <= o.order_date",
+        "o.order_date >= date('now', '-90 days')",
+        "o.order_date >= datetime('now', '-90 days')",
+    ],
+)
+def test_audit_passes_valid_relative_date_window(auditor, bundle, valid_rel_date_clause):
+    active_rule = bundle.get("metric.active_customer")
+    assert active_rule is not None
+    sql = f"""
+        SELECT count(DISTINCT c.id)
+        FROM customers c
+        JOIN orders o ON c.id = o.customer_id
+        WHERE o.status = 'completed'
+          AND {valid_rel_date_clause};
+    """
+    res = auditor.audit(sql, rules=[active_rule], context={"reference_date": "2025-03-15"})
+    assert res.status == AuditStatus.PASS
+    assert res.is_compliant is True
+
 
 
 
