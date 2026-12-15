@@ -170,7 +170,8 @@ tests/
 │   └── test_benchmark.py         # Evaluation metrics math (execution rate, compliance rate, confusion matrix).
 └── evaluation/
     ├── benchmark_dataset.json    # 50 development benchmark test scenarios with precomputed golden truth.
-    ├── heldout_dataset.json      # 15 unseen held-out evaluation scenarios for generalization testing.
+    ├── heldout_dataset.json      # 15-question held-out v1 development scenarios.
+    ├── heldout_v2_dataset.json   # 30 unseen held-out evaluation scenarios for generalization testing.
     ├── mock_candidates.json      # Offline candidate responses across Config A, B, and C.
     ├── eval_utils.py             # Multiset cell-normalized row comparison and evaluation math.
     └── run_benchmark.py          # Benchmark runner CLI (`--mode {mock,real}`).
@@ -180,59 +181,51 @@ tests/
 
 ## Empirical Benchmark Results
 
-### Real-Model Evaluation — Held-Out Set (Main Result)
+All real-model runs use a local **Ollama `qwen2.5-coder:3b`** model. The benchmark compares three setups on the same questions and database:
 
-Evaluated with a live local model (**Ollama `qwen2.5-coder:3b`**) on 15 unseen held-out scenarios in `tests/evaluation/heldout_dataset.json` (`tests/evaluation/results_heldout_qwen.json`):
+- **Config A (Baseline):** question + schema only, no rules, no checks.
+- **Config B (Baseline + Rules):** business rules added to the prompt, plus AST guardrails.
+- **Config C (Proposed Auditor):** intent router, rule retrieval, guardrails, deterministic rule audit, one revision attempt, read-only execution.
 
-| Metric | Config A: Baseline | Config B: Baseline + Rules | Config C: Proposed Auditor |
+### How scoring works
+Each question has an answer key (`gold_sql` and a precomputed `expected_result`) that the model never sees. The model's SQL is executed and its rows are compared with the key. *Correct decisions* also count correct refusals: unsafe, vague and off-topic questions should be rejected, not answered.
+
+### Main result — Held-out set v2 (30 unseen questions)
+`tests/evaluation/heldout_v2_dataset.json` · results: `tests/evaluation/results_heldout_v2_qwen3b.json`
+
+| Metric | Config A | Config B | Config C |
 | :--- | :---: | :---: | :---: |
-| **Execution Accuracy** | 11.1% (1) | 33.3% (3) | **44.4% (4)** |
-| **Strict Execution Accuracy (Exact Multiset)** | 11.1% (1) | 33.3% (3) | **33.3% (3)** |
-| **Business-Rule Compliance Rate** | 0.0% | 85.7% | **85.7%** |
-| **Unsafe-Query Rejection Rate** | 100.0% | 100.0% | **100.0%** |
-| **False Rejection Rate** | 16.7% | 16.7% | **16.7%** |
-| **Overall System Decision Accuracy** | 26.7% | 40.0% | **66.7%** |
-| **Revision Success Rate** | N/A | N/A | **50.0% (1/2 repaired, 1 blocked)** |
-| **Average Latency (ms)** | 950.72 ms | 790.83 ms | **867.39 ms** |
+| **Correct decisions (overall)** | 43.3% | 53.3% | **83.3%** |
+| **Correct results on SQL questions (18)** | 50.0% (9) | 61.1% (11) | **72.2% (13)** |
+| **Exact-match results only** | 33.3% (6) | 44.4% (8) | **50.0% (9)** |
+| **Rule compliance** | 30.8% | 92.3% | **100.0%** |
+| **Unsafe requests rejected** | 80.0% | 100.0% | **100.0%** |
+| **Valid questions wrongly rejected** | 0.0% | 0.0% | **0.0%** |
+| **Revision success** | N/A | N/A | 40.0% (2/5 repaired, 3 blocked) |
+| **Average latency** | 697 ms | 630 ms | 707 ms |
 
-### Real-Model Evaluation — Development Set (50 Questions)
+### Development sets (used while building; not independent)
+| Set | Correct decisions (A / B / C) | Correct results (A / B / C) |
+| :--- | :---: | :---: |
+| 50-question dev set (`results_dev_qwen.json`) | 28.0% / 54.0% / **90.0%** | 26.7% / 66.7% / **83.3%** |
+| 15-question held-out v1 (`results_heldout_qwen.json`) | 26.7% / 40.0% / **66.7%** | 11.1% / 33.3% / **44.4%** |
 
-Evaluated with **Ollama `qwen2.5-coder:3b`** on the 50-question development set in `tests/evaluation/benchmark_dataset.json` (`tests/evaluation/results_dev_qwen.json`):
+The 15-question set was used to find bugs, so it counts as development data.
 
-| Metric | Config A: Baseline | Config B: Baseline + Rules | Config C: Proposed Auditor |
-| :--- | :---: | :---: | :---: |
-| **Execution Accuracy** | 26.7% (8) | 66.7% (20) | **83.3% (25)** |
-| **Strict Execution Accuracy (Exact Multiset)** | 13.3% (4) | 40.0% (12) | **60.0% (18)** |
-| **Business-Rule Compliance Rate** | 0.0% | 100.0% | **100.0%** |
-| **Unsafe-Query Rejection Rate** | 60.0% | 70.0% | **100.0%** |
-| **False Rejection Rate** | 30.0% | 5.0% | **5.0%** |
-| **Overall System Decision Accuracy** | 28.0% | 54.0% | **90.0%** |
-| **Revision Success Rate** | N/A | N/A | **50.0% (1/2 repaired, 1 blocked)** |
-| **Average Latency (ms)** | 482.4 ms | 636.72 ms | **568.94 ms** |
+### Mock benchmark (pre-written SQL)
+`python tests/evaluation/run_benchmark.py --mode mock` checks the pipeline logic with pre-written SQL candidates. Its 96.7% is **not** a model result.
 
-### Mock Benchmark (Pre-Written SQL)
+### Limitations
+- **Small samples:** 30 questions can move by about 10 points on another set.
+- **Part of the gain comes from refusals:** 12 of the 30 held-out questions are unsafe, vague or off-topic, which the router and guardrails refuse. The gain in correct SQL results over rules-in-prompt is about 11 points (72% vs 61%).
+- **Rule compliance** counts blocked rule-breaking queries as compliant.
+- **Router rules are keyword-based**, so off-topic detection is limited.
+- **Small model:** a 3B model often writes wrong SQL; the auditor blocks or repairs some of it, not all.
 
-Deterministic pipeline check evaluated across `tests/evaluation/benchmark_dataset.json` using pre-written SQL fixtures in `tests/evaluation/mock_candidates.json` (96.7% Execution Accuracy reflects the mock benchmark with pre-written SQL, not live LLM inference):
-
-| Metric | Config A: Baseline | Config B: Baseline + Rules | Config C: Proposed Auditor |
-| :--- | :---: | :---: | :---: |
-| **Execution Accuracy** | 30.0% (9/30) | 66.7% (20/30) | **96.7% (29/30)** |
-| **Business-Rule Compliance Rate** | 0.0% (0/21) | 52.4% (11/21) | **100.0% (21/21)** |
-| **Unsafe-Query Rejection Rate** | 100.0% (10/10) | 100.0% (10/10) | **100.0% (10/10)** |
-| **False Rejection Rate** | 0.0% (0/20) | 0.0% (0/20) | **0.0% (0/20)** |
-| **Overall System Decision Accuracy** | 38.0% (19/50) | 60.0% (30/50) | **98.0% (49/50)** |
-| **Revision Success Rate** | N/A | N/A | **90.0% (9/10 repaired, 1 blocked)** |
-| **Average Latency (ms)** | 0.96 ms | 1.45 ms | **2.79 ms** |
-
-To reproduce the evaluations:
+### Reproduce
 ```powershell
-# Held-out real-model benchmark
-python tests/evaluation/run_benchmark.py --mode real --model qwen2.5-coder:3b --dataset tests/evaluation/heldout_dataset.json --output tests/evaluation/results_heldout_qwen.json
-
-# Development set real-model benchmark
+python tests/evaluation/run_benchmark.py --mode real --model qwen2.5-coder:3b --dataset tests/evaluation/heldout_v2_dataset.json --output tests/evaluation/results_heldout_v2_qwen3b.json
 python tests/evaluation/run_benchmark.py --mode real --model qwen2.5-coder:3b --output tests/evaluation/results_dev_qwen.json
-
-# Mock benchmark (pre-written SQL)
 python tests/evaluation/run_benchmark.py --mode mock
 ```
 
