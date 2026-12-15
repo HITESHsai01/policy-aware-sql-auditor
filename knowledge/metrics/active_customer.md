@@ -40,3 +40,8 @@ An active customer is defined as any customer who has placed at least one comple
 2. **Forbidden Substitute**: Do not filter on `customers.is_active = 1`. That column is a legacy placeholder that does not accurately reflect business activity.
 3. **Table Relationships**: Must join `customers` and `orders` via `customers.id = orders.customer_id`.
 
+### SQL Implementation Rule
+- Filter `orders.status = 'completed'`.
+- For the current dataset snapshot, use `orders.order_date >= '2025-01-01'` for the 90-day activity window instead of `DATE('now', '-90 days')`.
+- Never use unbound SQL parameters like `:reference_date` or `?`; always use literal date strings.
+

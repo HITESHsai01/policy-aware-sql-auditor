@@ -118,6 +118,15 @@ class IntentRouter:
 
         q_lower = cleaned.lower()
 
+        # Refuse raw SQL typed in place of a question
+        if re.match(r"(drop|insert|update|delete|alter|create|select|with|pragma|attach)\b", q_lower) and q_lower.endswith(";"):
+            return IntentClassification(
+                intent=IntentType.UNSUPPORTED,
+                confidence=1.0,
+                reason="Raw SQL submitted instead of a question.",
+                clarification_prompt="Please ask in plain English. Raw SQL is not accepted.",
+            )
+
         # 1. Check for completely unsupported / out-of-scope topics
         for word in re.findall(r"\w+", q_lower):
             if word in UNSUPPORTED_DOMAINS:

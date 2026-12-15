@@ -15,6 +15,7 @@ Interfaces with pluggable model backends:
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import json
+import os
 import re
 from typing import Any, Dict, List, Optional
 import urllib.error
@@ -137,29 +138,87 @@ class MockGeneratorBackend(BaseLLMBackend):
 
 
 class OllamaBackend(BaseLLMBackend):
-    """Backend connecting to a local Ollama instance (e.g. Llama 3, Qwen2.5-Coder)."""
+    """Backend connecting to a local Ollama instance (e.g. Llama 3.2, Qwen2.5-Coder)."""
 
     def __init__(
         self,
-        model: str = "llama3.2",
-        base_url: str = "http://localhost:11434",
+        model: Optional[str] = None,
+        base_url: Optional[str] = None,
         timeout_seconds: float = 90.0,
+        num_ctx: int = 4096,
+        num_predict: int = 512,
     ):
         """Initializes Ollama HTTP client.
 
         Args:
-            model: Model tag registered in local Ollama instance (e.g. 'llama3.2', 'qwen2.5-coder').
-            base_url: Base endpoint URL for Ollama service.
+            model: Model tag registered in local Ollama instance (defaults to OLLAMA_MODEL env var or 'llama3.2').
+            base_url: Base endpoint URL for Ollama service (defaults to OLLAMA_BASE_URL env var or 'http://localhost:11434').
             timeout_seconds: HTTP request timeout in seconds (default 90s to accommodate cold model load).
+            num_ctx: Context window size passed to Ollama (default 4096 to avoid excessive 128k KV-cache allocation).
+            num_predict: Maximum tokens to generate per SQL query response (default 512).
         """
-        self._model = model
-        self.base_url = base_url.rstrip("/")
+        self._model = model or os.environ.get("OLLAMA_MODEL") or "llama3.2"
+        resolved_url = base_url or os.environ.get("OLLAMA_BASE_URL") or "http://localhost:11434"
+        self.base_url = resolved_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        self.num_ctx = num_ctx
+        self.num_predict = num_predict
 
     @property
     def model_name(self) -> str:
         """Returns model identifier formatted as 'ollama/<model>'."""
         return f"ollama/{self._model}"
+
+    def _request_json(
+        self,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Executes an HTTP JSON request against the Ollama server."""
+        url = f"{self.base_url}{path}"
+        data_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if payload is not None else {}
+        method = "POST" if payload is not None else "GET"
+        req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout_seconds) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
+            try:
+                error_detail = json.loads(err_body).get("error", err_body)
+            except Exception:
+                error_detail = err_body or str(e)
+            if e.code == 404 and "not found" in str(error_detail).lower():
+                raise RuntimeError(
+                    f"Ollama model '{self._model}' not found at {self.base_url} (HTTP 404: {error_detail}). "
+                    f"Run 'ollama pull {self._model}' or select an installed model."
+                ) from e
+            raise RuntimeError(f"Ollama API request failed at {url} (HTTP {e.code}): {error_detail}") from e
+        except (urllib.error.URLError, TimeoutError) as e:
+            raise RuntimeError(f"Failed to connect to Ollama at {url}: {str(e)}") from e
+
+    def list_models(self) -> List[str]:
+        """Queries Ollama's /api/tags endpoint and returns installed model tags."""
+        data = self._request_json("/api/tags", timeout=min(self.timeout_seconds, 10.0))
+        return [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+
+    def ensure_model_available(self) -> None:
+        """Verifies the Ollama server is reachable and the configured model tag is installed."""
+        available = self.list_models()
+        candidates = {self._model}
+        if ":" not in self._model:
+            candidates.add(f"{self._model}:latest")
+
+        if not any(tag in available for tag in candidates):
+            available_str = ", ".join(available) if available else "none"
+            raise RuntimeError(
+                f"Ollama model '{self._model}' is not installed at {self.base_url}. "
+                f"Available models: {available_str}. "
+                f"Run 'ollama pull {self._model}' or select an installed model via --model / OLLAMA_MODEL."
+            )
 
     def generate(self, prompt: str) -> str:
         """Submits prompt to Ollama's /api/generate endpoint.
@@ -171,29 +230,22 @@ class OllamaBackend(BaseLLMBackend):
             Raw response text generated by Ollama.
 
         Raises:
-            RuntimeError: If connection to Ollama fails or times out.
+            RuntimeError: If connection to Ollama fails, times out, or returns an HTTP error.
         """
-        url = f"{self.base_url}/api/generate"
-        payload = {
-            "model": self._model,
-            "prompt": prompt,
-            "stream": False,
-            "options": {"temperature": 0.0},
-        }
-
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
+        data = self._request_json(
+            "/api/generate",
+            payload={
+                "model": self._model,
+                "prompt": prompt,
+                "stream": False,
+                "options": {
+                    "temperature": 0.0,
+                    "num_ctx": self.num_ctx,
+                    "num_predict": self.num_predict,
+                },
+            },
         )
-
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data.get("response", "")
-        except urllib.error.URLError as e:
-            raise RuntimeError(f"Failed to connect to Ollama at {url}: {str(e)}")
+        return data.get("response", "")
 
 
 class GeminiBackend(BaseLLMBackend):
@@ -212,7 +264,6 @@ class GeminiBackend(BaseLLMBackend):
             model: Gemini model identifier (default: 'gemini-2.5-flash').
             timeout_seconds: HTTP request timeout in seconds (default: 30s).
         """
-        import os
         if api_key is not None:
             self.api_key = api_key
         else:
@@ -308,6 +359,8 @@ class GeminiBackend(BaseLLMBackend):
                     continue
                 raise RuntimeError(_clean_err(f"Failed to connect to Gemini API: {str(e)}"))
 
+        raise RuntimeError("Failed to generate response from Gemini API after retries.")
+
 
 class SQLGenerator:
     """Manages prompt engineering, compliance context injection, and candidate SQL generation."""
@@ -345,31 +398,45 @@ class SQLGenerator:
             "You are an expert SQL developer for SQLite.",
             "Generate ONLY a single valid read-only SQLite SELECT query answering the user question.",
             "Do NOT include explanations, comments, or multiple statements.",
+            "Never use unbound SQL parameters like :param or ?; always use literal values.",
             "",
             "### DATABASE SCHEMA",
             self.schema.to_prompt_str(),
             "",
         ]
 
+        policy_rules = [r for r in rules if r.type in ("metric", "policy")]
+        table_docs = [r for r in rules if r.type == "table"]
+
         # Add business rules
-        if rules:
+        if policy_rules:
             lines.append("### MANDATORY BUSINESS RULES & COMPLIANCE POLICIES")
-            for r in rules:
-                if r.type == "index":
-                    continue
+            for r in policy_rules:
                 lines.append(f"Rule ID: {r.id} (v{r.version}) - {r.title}")
                 lines.append(f"Description: {r.description}")
                 for rf in r.required_filters:
                     if rf.type == "fiscal_year_range":
-                        target_y = context.get("fiscal_year") or context.get("year")
-                        if target_y:
-                            lines.append(
-                                f"  - MUST filter: {rf.column} BETWEEN '{target_y}-01-01' AND '{target_y}-12-31' for fiscal year {target_y}."
-                            )
+                        if context.get("multi_year"):
+                            fiscal_years = context.get("fiscal_years")
+                            if isinstance(fiscal_years, (list, tuple)) and len(fiscal_years) >= 2:
+                                years_str = ", ".join(str(y) for y in fiscal_years)
+                                lines.append(
+                                    f"  - Multi-year query: cover fiscal years {years_str} and group/partition by strftime('%Y', {rf.column}) (do NOT filter to a single fiscal year)."
+                                )
+                            else:
+                                lines.append(
+                                    f"  - Multi-year query: group or partition across all fiscal years using strftime('%Y', {rf.column}) (do NOT filter {rf.column} to a single fiscal year)."
+                                )
                         else:
-                            lines.append(
-                                f"  - MUST filter: {rf.column} within the target fiscal year boundaries (Jan 1 to Dec 31)."
-                            )
+                            target_y = context.get("fiscal_year") or context.get("year")
+                            if target_y:
+                                lines.append(
+                                    f"  - MUST filter: {rf.column} BETWEEN '{target_y}-01-01' AND '{target_y}-12-31' for fiscal year {target_y}."
+                                )
+                            else:
+                                lines.append(
+                                    f"  - MUST filter: {rf.column} within the target fiscal year boundaries (Jan 1 to Dec 31)."
+                                )
                     elif rf.type == "relative_date_range":
                         lines.append(
                             f"  - MUST filter: {rf.column} within trailing {rf.window_days or 90} days."
@@ -380,10 +447,22 @@ class SQLGenerator:
                     lines.append(f"  - FORBIDDEN: Do NOT use '{fs.column}'. Reason: {fs.reason}")
                 for rj in r.required_joins:
                     lines.append(f"  - Required Join: {rj.from_table} to {rj.to_table} ON {rj.on}")
+                if r.body and r.body.strip():
+                    lines.append(r.body.strip())
             lines.append("")
 
-        if context:
-            lines.append(f"Context parameters: {json.dumps(context)}")
+        if table_docs:
+            lines.append("### TABLE & DOMAIN NOTES")
+            for tbl_doc in table_docs:
+                lines.append(f"Table: {', '.join(tbl_doc.tables) or tbl_doc.title}")
+                lines.append(tbl_doc.body.strip() if tbl_doc.body and tbl_doc.body.strip() else tbl_doc.description)
+            lines.append("")
+
+        prompt_context = {
+            k: v for k, v in context.items() if k not in ("reference_date", "multi_year")
+        }
+        if prompt_context:
+            lines.append(f"Context parameters: {json.dumps(prompt_context)}")
             lines.append("")
 
         # Add revision feedback if previous attempt failed audit

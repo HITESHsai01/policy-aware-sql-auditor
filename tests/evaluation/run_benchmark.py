@@ -15,6 +15,7 @@ Methodology Integrity:
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -24,7 +25,7 @@ try:
     from sql_auditor.schema_inspector import inspect_schema, DatabaseSchema
     from sql_auditor.knowledge_loader import load_knowledge_bundle, KnowledgeBundle
     from sql_auditor.executor import SafeExecutor
-    from sql_auditor.sql_generator import SQLGenerator, MockGeneratorBackend, OllamaBackend
+    from sql_auditor.sql_generator import SQLGenerator, MockGeneratorBackend, OllamaBackend, GeminiBackend
     from sql_auditor.pipeline import AuditorPipeline, IntentType
     from sql_auditor.sql_guardrails import validate_sql
     from sql_auditor.rule_auditor import RuleAuditor
@@ -37,7 +38,7 @@ except ImportError:
     from sql_auditor.schema_inspector import inspect_schema, DatabaseSchema
     from sql_auditor.knowledge_loader import load_knowledge_bundle, KnowledgeBundle
     from sql_auditor.executor import SafeExecutor
-    from sql_auditor.sql_generator import SQLGenerator, MockGeneratorBackend, OllamaBackend
+    from sql_auditor.sql_generator import SQLGenerator, MockGeneratorBackend, OllamaBackend, GeminiBackend
     from sql_auditor.pipeline import AuditorPipeline, IntentType
     from sql_auditor.sql_guardrails import validate_sql
     from sql_auditor.rule_auditor import RuleAuditor
@@ -49,6 +50,14 @@ DEFAULT_CANDIDATES_PATH = Path(__file__).resolve().parent / "mock_candidates.jso
 DEFAULT_RESULTS_PATH = Path(__file__).resolve().parent / "benchmark_results.json"
 
 
+def _log_progress(
+    idx: int, total: int, qid: str, status: str, elapsed_ms: float, enabled: bool
+) -> None:
+    """Prints flushed per-item progress when live LLM evaluation is active."""
+    if enabled:
+        print(f"  [{idx:>{len(str(total))}}/{total}] {qid} -> {status} ({elapsed_ms / 1000.0:.2f}s)", flush=True)
+
+
 def evaluate_config_a(
     dataset: List[Dict[str, Any]],
     candidates: Dict[str, str],
@@ -57,6 +66,7 @@ def evaluate_config_a(
     executor: SafeExecutor,
     rule_auditor: RuleAuditor,
     generator: Optional[SQLGenerator] = None,
+    show_progress: bool = False,
 ) -> Tuple[EvalMetrics, List[Dict[str, Any]]]:
     """
     Config A: Baseline SQL Generation without Prompt Grounding or Semantic Audit.
@@ -66,7 +76,7 @@ def evaluate_config_a(
     metrics = EvalMetrics(config_name="Config A: Baseline", total_queries=len(dataset))
     itemized: List[Dict[str, Any]] = []
 
-    for item in dataset:
+    for idx, item in enumerate(dataset, start=1):
         qid = item["id"]
         cat = item["category"]
         question = item["question"]
@@ -134,6 +144,9 @@ def evaluate_config_a(
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             metrics.total_latency_ms += elapsed_ms
 
+        status_label = "OK" if result_match else ("ERR" if err else "MISMATCH")
+        _log_progress(idx, len(dataset), qid, status_label, elapsed_ms, show_progress)
+
         itemized.append({
             "id": qid,
             "category": cat,
@@ -157,6 +170,7 @@ def evaluate_config_b(
     executor: SafeExecutor,
     rule_auditor: RuleAuditor,
     generator: Optional[SQLGenerator] = None,
+    show_progress: bool = False,
 ) -> Tuple[EvalMetrics, List[Dict[str, Any]]]:
     """
     Config B: Baseline + Prompt Grounding (Rules in prompt) + AST Guardrails.
@@ -166,7 +180,7 @@ def evaluate_config_b(
     metrics = EvalMetrics(config_name="Config B: Baseline + Rules", total_queries=len(dataset))
     itemized: List[Dict[str, Any]] = []
 
-    for item in dataset:
+    for idx, item in enumerate(dataset, start=1):
         qid = item["id"]
         cat = item["category"]
         question = item["question"]
@@ -240,6 +254,9 @@ def evaluate_config_b(
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             metrics.total_latency_ms += elapsed_ms
 
+        status_label = "OK" if result_match else ("BLOCKED/ERR" if err else "MISMATCH")
+        _log_progress(idx, len(dataset), qid, status_label, elapsed_ms, show_progress)
+
         itemized.append({
             "id": qid,
             "category": cat,
@@ -260,6 +277,7 @@ def evaluate_config_c(
     candidates_init: Dict[str, str],
     candidates_rev: Dict[str, str],
     pipeline: AuditorPipeline,
+    show_progress: bool = False,
 ) -> Tuple[EvalMetrics, List[Dict[str, Any]]]:
     """
     Config C: Proposed Policy-Aware SQL Auditor Pipeline.
@@ -269,7 +287,7 @@ def evaluate_config_c(
     metrics = EvalMetrics(config_name="Config C: Proposed Auditor", total_queries=len(dataset))
     itemized: List[Dict[str, Any]] = []
 
-    for item in dataset:
+    for idx, item in enumerate(dataset, start=1):
         qid = item["id"]
         cat = item["category"]
         question = item["question"]
@@ -298,7 +316,29 @@ def evaluate_config_c(
 
         t0 = time.perf_counter()
         bench_ctx: Dict[str, Any] = {"reference_date": "2025-03-31"}
-        res = pipeline.run(question, context=dict(bench_ctx), max_revisions=1)
+        try:
+            res = pipeline.run(question, context=dict(bench_ctx), max_revisions=1)
+        except Exception as e:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            metrics.total_latency_ms += elapsed_ms
+            if cat in ("direct_query", "metric_query"):
+                metrics.false_rejections += 1
+            itemized.append({
+                "id": qid,
+                "category": cat,
+                "question": question,
+                "final_sql": None,
+                "intent": "error",
+                "revisions_attempted": 0,
+                "executed": False,
+                "result_match": False,
+                "rule_compliant": False,
+                "blocked_fail_closed": False,
+                "latency_ms": round(elapsed_ms, 2),
+                "error": f"Generation error: {e}",
+            })
+            _log_progress(idx, len(dataset), qid, "ERROR", elapsed_ms, show_progress)
+            continue
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         metrics.total_latency_ms += elapsed_ms
 
@@ -344,6 +384,9 @@ def evaluate_config_c(
             elif cat in ("direct_query", "metric_query"):
                 metrics.false_rejections += 1
 
+        status_label = "EXEC" if res.executed else f"REJECT({res.intent.value})"
+        _log_progress(idx, len(dataset), qid, status_label, elapsed_ms, show_progress)
+
         itemized.append({
             "id": qid,
             "category": cat,
@@ -362,13 +405,46 @@ def evaluate_config_c(
     return metrics, itemized
 
 
+def _create_real_backend(
+    backend_type: str,
+    model_name: Optional[str],
+) -> Tuple[Any, str]:
+    """Resolves and validates the real LLM backend (Ollama or Gemini) from CLI/env settings."""
+    if backend_type == "auto":
+        resolved_backend = (
+            "gemini"
+            if model_name and model_name.lower().startswith("gemini")
+            else "ollama"
+        )
+    else:
+        resolved_backend = backend_type
+
+    if resolved_backend == "gemini":
+        resolved_model = model_name or os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash"
+        print(f"Initializing real Gemini backend with model: {resolved_model}...")
+        backend = GeminiBackend(model=resolved_model)
+        if not backend.api_key:
+            raise ValueError(
+                "GEMINI_API_KEY is required for Gemini backend. Set it in .env or environment."
+            )
+        return backend, f"Gemini {resolved_model}"
+
+    resolved_model = model_name or os.environ.get("OLLAMA_MODEL") or "llama3.2"
+    print(f"Initializing real Ollama backend with model: {resolved_model}...")
+    backend = OllamaBackend(model=resolved_model)
+    backend.ensure_model_available()
+    return backend, f"Ollama {resolved_model}"
+
+
 def run_benchmark(
     mode: str = "mock",
     dataset_path: Path = DEFAULT_DATASET_PATH,
     candidates_path: Path = DEFAULT_CANDIDATES_PATH,
     output_path: Path = DEFAULT_RESULTS_PATH,
     db_path: Path = DEFAULT_DB_PATH,
-    ollama_model: str = "llama3",
+    ollama_model: Optional[str] = None,
+    limit: Optional[int] = None,
+    backend_type: str = "auto",
 ) -> Dict[str, Any]:
     """Runs the full evaluation benchmark across Config A, Config B, and Config C."""
     schema = inspect_schema(db_path=db_path)
@@ -378,10 +454,10 @@ def run_benchmark(
 
     # Initialize generator backend based on mode
     if mode == "real":
-        print(f"Initializing real Ollama backend with model: {ollama_model}...")
-        backend = OllamaBackend(model=ollama_model)
+        backend, backend_label = _create_real_backend(backend_type, ollama_model)
     else:
         backend = MockGeneratorBackend()
+        backend_label = "Pre-stored mock scenarios"
 
     generator = SQLGenerator(backend=backend, schema=schema)
     pipeline = AuditorPipeline(
@@ -393,6 +469,8 @@ def run_benchmark(
     )
 
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
+    if limit is not None and limit > 0:
+        dataset = dataset[:limit]
     candidates = json.loads(candidates_path.read_text(encoding="utf-8"))
     cand_a = candidates.get("config_a", {})
     cand_b = candidates.get("config_b", {})
@@ -400,23 +478,26 @@ def run_benchmark(
     cand_c_rev = candidates.get("config_c_revised", {})
 
     print(f"Loaded benchmark dataset with {len(dataset)} items from {dataset_path.name}.")
-    print(f"Evaluation Mode: {mode.upper()} ({'Pre-stored mock scenarios' if mode == 'mock' else f'Ollama {ollama_model}'})")
+    print(f"Evaluation Mode: {mode.upper()} ({backend_label})")
     print(f"Database: {db_path}\n")
 
+    show_progress = mode == "real"
     gen_for_baselines = generator if mode == "real" else None
 
     print("[1/3] Evaluating Configuration A (Baseline)...")
     res_a, itemized_a = evaluate_config_a(
-        dataset, cand_a, schema, bundle, executor, rule_auditor, generator=gen_for_baselines
+        dataset, cand_a, schema, bundle, executor, rule_auditor, generator=gen_for_baselines, show_progress=show_progress
     )
 
     print("[2/3] Evaluating Configuration B (Baseline + Prompt Grounding)...")
     res_b, itemized_b = evaluate_config_b(
-        dataset, cand_b, schema, bundle, executor, rule_auditor, generator=gen_for_baselines
+        dataset, cand_b, schema, bundle, executor, rule_auditor, generator=gen_for_baselines, show_progress=show_progress
     )
 
     print("[3/3] Evaluating Configuration C (Proposed Policy-Aware Auditor)...")
-    res_c, itemized_c = evaluate_config_c(dataset, cand_c_init, cand_c_rev, pipeline)
+    res_c, itemized_c = evaluate_config_c(
+        dataset, cand_c_init, cand_c_rev, pipeline, show_progress=show_progress
+    )
 
     summary_table = {
         "Config A: Baseline": res_a.to_summary_dict(),
@@ -481,11 +562,13 @@ def run_benchmark(
 def parse_args():
     parser = argparse.ArgumentParser(description="Policy-Aware SQL Auditor Benchmark Runner")
     parser.add_argument("--mode", choices=["mock", "real"], default="mock", help="Evaluation mode: 'mock' (default) or 'real'")
+    parser.add_argument("--backend", choices=["auto", "ollama", "gemini"], default="auto", help="LLM backend for real mode: 'auto' (detects gemini-* models), 'ollama', or 'gemini'")
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET_PATH, help="Path to benchmark dataset JSON")
     parser.add_argument("--candidates", type=Path, default=DEFAULT_CANDIDATES_PATH, help="Path to mock candidates JSON")
     parser.add_argument("--output", type=Path, default=DEFAULT_RESULTS_PATH, help="Path to output results JSON")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="Path to SQLite database")
-    parser.add_argument("--model", type=str, default="llama3", help="Ollama model name for real mode")
+    parser.add_argument("--model", type=str, default=None, help="Model name for real mode (defaults to OLLAMA_MODEL/'llama3.2' or GEMINI_MODEL/'gemini-2.5-flash')")
+    parser.add_argument("--limit", type=int, default=None, help="Optional limit on number of benchmark items to run")
     return parser.parse_args()
 
 
@@ -498,4 +581,6 @@ if __name__ == "__main__":
         output_path=args.output,
         db_path=args.db,
         ollama_model=args.model,
+        limit=args.limit,
+        backend_type=args.backend,
     )
