@@ -129,3 +129,94 @@ def test_gemini_backend_custom_model():
     assert backend.api_key == "fake-key"
 
 
+def test_ollama_backend_env_defaults(monkeypatch):
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen2.5-coder")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11435/")
+    backend = OllamaBackend()
+    assert backend.model_name == "ollama/qwen2.5-coder"
+    assert backend.base_url == "http://127.0.0.1:11435"
+
+
+def test_ollama_backend_404_model_not_found(monkeypatch):
+    import io
+    import urllib.error
+
+    def fake_urlopen(req, timeout=None):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            404,
+            "Not Found",
+            hdrs=None,
+            fp=io.BytesIO(b'{"error":"model \'llama3\' not found"}'),
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    backend = OllamaBackend(model="llama3")
+    with pytest.raises(RuntimeError, match="Ollama model 'llama3' not found"):
+        backend.generate("SELECT 1;")
+
+
+def test_ollama_backend_ensure_model_available(monkeypatch):
+    import io
+    import json
+
+    class FakeResp:
+        def __init__(self, payload: bytes):
+            self._buf = io.BytesIO(payload)
+
+        def read(self):
+            return self._buf.read()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda req, timeout=None: FakeResp(
+            json.dumps({"models": [{"name": "llama3.2:latest"}]}).encode("utf-8")
+        ),
+    )
+
+    # Implicit :latest tag resolves cleanly
+    OllamaBackend(model="llama3.2").ensure_model_available()
+
+    # Missing model raises clear message with available models
+    with pytest.raises(RuntimeError, match="Available models: llama3.2:latest"):
+        OllamaBackend(model="llama3").ensure_model_available()
+
+
+def test_ollama_backend_generate_passes_bounded_options(monkeypatch):
+    import json
+
+    captured = {}
+
+    class FakeResp:
+        def read(self):
+            return json.dumps({"response": "SELECT 1;"}).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        captured["payload"] = json.loads(req.data.decode("utf-8"))
+        return FakeResp()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    backend = OllamaBackend(model="llama3.2", num_ctx=4096, num_predict=256)
+    out = backend.generate("SELECT 1;")
+    assert out == "SELECT 1;"
+    assert captured["payload"]["options"] == {
+        "temperature": 0.0,
+        "num_ctx": 4096,
+        "num_predict": 256,
+    }
+
+
+
+

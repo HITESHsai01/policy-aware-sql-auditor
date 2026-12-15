@@ -233,4 +233,97 @@ class TestHarnessExecution:
         )
         assert itemized_b[0]["candidate_sql"] == "SELECT 1;"
 
+    def test_evaluate_config_c_handles_generation_error(self):
+        from tests.evaluation.run_benchmark import evaluate_config_c
+        from sql_auditor.schema_inspector import inspect_schema
+        from sql_auditor.knowledge_loader import load_knowledge_bundle
+        from sql_auditor.executor import SafeExecutor
+        from sql_auditor.rule_auditor import RuleAuditor
+        from sql_auditor.sql_generator import BaseLLMBackend, SQLGenerator
+        from sql_auditor.pipeline import AuditorPipeline
+
+        class FailingBackend(BaseLLMBackend):
+            @property
+            def model_name(self) -> str:
+                return "failing-test"
+
+            def generate(self, prompt: str) -> str:
+                raise RuntimeError("Simulated backend timeout")
+
+        schema = inspect_schema()
+        bundle = load_knowledge_bundle(schema=schema)
+        executor = SafeExecutor()
+        rule_auditor = RuleAuditor(schema=schema)
+        generator = SQLGenerator(backend=FailingBackend(), schema=schema)
+        pipeline = AuditorPipeline(
+            schema=schema,
+            bundle=bundle,
+            generator=generator,
+            executor=executor,
+            rule_auditor=rule_auditor,
+        )
+
+        mini_dataset = [{
+            "id": "test_01",
+            "category": "direct_query",
+            "question": "List all departments.",
+            "expected_result": [[1, "Engineering"]],
+            "applicable_rules": [],
+        }]
+
+        metrics_c, itemized_c = evaluate_config_c(mini_dataset, {}, {}, pipeline)
+        assert itemized_c[0]["executed"] is False
+        assert itemized_c[0]["intent"] == "error"
+        assert "Simulated backend timeout" in itemized_c[0]["error"]
+        assert metrics_c.false_rejections == 1
+
+    def test_real_mode_preflight_fails_fast_on_missing_model(self, monkeypatch, tmp_path):
+        from sql_auditor.sql_generator import OllamaBackend
+
+        def fail_preflight(self):
+            raise RuntimeError("Ollama model 'llama3' is not installed")
+
+        monkeypatch.setattr(OllamaBackend, "ensure_model_available", fail_preflight)
+        with pytest.raises(RuntimeError, match="not installed"):
+            run_benchmark(
+                mode="real",
+                output_path=tmp_path / "out.json",
+                ollama_model="llama3",
+            )
+
+    def test_run_benchmark_mock_mode_with_limit(self, tmp_path):
+        out_file = tmp_path / "limited_results.json"
+        results = run_benchmark(
+            mode="mock",
+            output_path=out_file,
+            limit=5,
+        )
+        assert results["metadata"]["total_benchmark_cases"] == 5
+        assert len(results["itemized_details"]["config_a"]) == 5
+        assert len(results["itemized_details"]["config_c"]) == 5
+
+    def test_create_real_backend_gemini_autodetect_and_explicit(self, monkeypatch):
+        from tests.evaluation.run_benchmark import _create_real_backend
+        from sql_auditor.sql_generator import GeminiBackend
+
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        backend, label = _create_real_backend("auto", "gemini-3.5-flash")
+        assert isinstance(backend, GeminiBackend)
+        assert backend.model_name == "gemini/gemini-3.5-flash"
+        assert label == "Gemini gemini-3.5-flash"
+
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+        backend2, label2 = _create_real_backend("gemini", None)
+        assert isinstance(backend2, GeminiBackend)
+        assert backend2.model_name == "gemini/gemini-2.5-flash"
+        assert label2 == "Gemini gemini-2.5-flash"
+
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        with pytest.raises(ValueError, match="GEMINI_API_KEY is required"):
+            _create_real_backend("auto", "gemini-3.5-flash")
+
+
+
+
 

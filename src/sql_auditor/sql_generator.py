@@ -15,6 +15,7 @@ Interfaces with pluggable model backends:
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import json
+import os
 import re
 from typing import Any, Dict, List, Optional
 import urllib.error
@@ -137,29 +138,87 @@ class MockGeneratorBackend(BaseLLMBackend):
 
 
 class OllamaBackend(BaseLLMBackend):
-    """Backend connecting to a local Ollama instance (e.g. Llama 3, Qwen2.5-Coder)."""
+    """Backend connecting to a local Ollama instance (e.g. Llama 3.2, Qwen2.5-Coder)."""
 
     def __init__(
         self,
-        model: str = "llama3.2",
-        base_url: str = "http://localhost:11434",
+        model: Optional[str] = None,
+        base_url: Optional[str] = None,
         timeout_seconds: float = 90.0,
+        num_ctx: int = 4096,
+        num_predict: int = 512,
     ):
         """Initializes Ollama HTTP client.
 
         Args:
-            model: Model tag registered in local Ollama instance (e.g. 'llama3.2', 'qwen2.5-coder').
-            base_url: Base endpoint URL for Ollama service.
+            model: Model tag registered in local Ollama instance (defaults to OLLAMA_MODEL env var or 'llama3.2').
+            base_url: Base endpoint URL for Ollama service (defaults to OLLAMA_BASE_URL env var or 'http://localhost:11434').
             timeout_seconds: HTTP request timeout in seconds (default 90s to accommodate cold model load).
+            num_ctx: Context window size passed to Ollama (default 4096 to avoid excessive 128k KV-cache allocation).
+            num_predict: Maximum tokens to generate per SQL query response (default 512).
         """
-        self._model = model
-        self.base_url = base_url.rstrip("/")
+        self._model = model or os.environ.get("OLLAMA_MODEL") or "llama3.2"
+        resolved_url = base_url or os.environ.get("OLLAMA_BASE_URL") or "http://localhost:11434"
+        self.base_url = resolved_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        self.num_ctx = num_ctx
+        self.num_predict = num_predict
 
     @property
     def model_name(self) -> str:
         """Returns model identifier formatted as 'ollama/<model>'."""
         return f"ollama/{self._model}"
+
+    def _request_json(
+        self,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Executes an HTTP JSON request against the Ollama server."""
+        url = f"{self.base_url}{path}"
+        data_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if payload is not None else {}
+        method = "POST" if payload is not None else "GET"
+        req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout_seconds) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
+            try:
+                error_detail = json.loads(err_body).get("error", err_body)
+            except Exception:
+                error_detail = err_body or str(e)
+            if e.code == 404 and "not found" in str(error_detail).lower():
+                raise RuntimeError(
+                    f"Ollama model '{self._model}' not found at {self.base_url} (HTTP 404: {error_detail}). "
+                    f"Run 'ollama pull {self._model}' or select an installed model."
+                ) from e
+            raise RuntimeError(f"Ollama API request failed at {url} (HTTP {e.code}): {error_detail}") from e
+        except (urllib.error.URLError, TimeoutError) as e:
+            raise RuntimeError(f"Failed to connect to Ollama at {url}: {str(e)}") from e
+
+    def list_models(self) -> List[str]:
+        """Queries Ollama's /api/tags endpoint and returns installed model tags."""
+        data = self._request_json("/api/tags", timeout=min(self.timeout_seconds, 10.0))
+        return [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+
+    def ensure_model_available(self) -> None:
+        """Verifies the Ollama server is reachable and the configured model tag is installed."""
+        available = self.list_models()
+        candidates = {self._model}
+        if ":" not in self._model:
+            candidates.add(f"{self._model}:latest")
+
+        if not any(tag in available for tag in candidates):
+            available_str = ", ".join(available) if available else "none"
+            raise RuntimeError(
+                f"Ollama model '{self._model}' is not installed at {self.base_url}. "
+                f"Available models: {available_str}. "
+                f"Run 'ollama pull {self._model}' or select an installed model via --model / OLLAMA_MODEL."
+            )
 
     def generate(self, prompt: str) -> str:
         """Submits prompt to Ollama's /api/generate endpoint.
@@ -171,29 +230,22 @@ class OllamaBackend(BaseLLMBackend):
             Raw response text generated by Ollama.
 
         Raises:
-            RuntimeError: If connection to Ollama fails or times out.
+            RuntimeError: If connection to Ollama fails, times out, or returns an HTTP error.
         """
-        url = f"{self.base_url}/api/generate"
-        payload = {
-            "model": self._model,
-            "prompt": prompt,
-            "stream": False,
-            "options": {"temperature": 0.0},
-        }
-
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
+        data = self._request_json(
+            "/api/generate",
+            payload={
+                "model": self._model,
+                "prompt": prompt,
+                "stream": False,
+                "options": {
+                    "temperature": 0.0,
+                    "num_ctx": self.num_ctx,
+                    "num_predict": self.num_predict,
+                },
+            },
         )
-
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data.get("response", "")
-        except urllib.error.URLError as e:
-            raise RuntimeError(f"Failed to connect to Ollama at {url}: {str(e)}")
+        return data.get("response", "")
 
 
 class GeminiBackend(BaseLLMBackend):
@@ -212,7 +264,6 @@ class GeminiBackend(BaseLLMBackend):
             model: Gemini model identifier (default: 'gemini-2.5-flash').
             timeout_seconds: HTTP request timeout in seconds (default: 30s).
         """
-        import os
         if api_key is not None:
             self.api_key = api_key
         else:
@@ -355,7 +406,8 @@ class SQLGenerator:
         if rules:
             lines.append("### MANDATORY BUSINESS RULES & COMPLIANCE POLICIES")
             for r in rules:
-                if r.type == "index":
+                if r.type not in ("metric", "policy"):
+                    
                     continue
                 lines.append(f"Rule ID: {r.id} (v{r.version}) - {r.title}")
                 lines.append(f"Description: {r.description}")
