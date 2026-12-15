@@ -87,6 +87,7 @@ def evaluate_config_a(
         t0 = time.perf_counter()
         executed = False
         result_match = False
+        strict_match = False
         is_compliant = False
         err = None
 
@@ -123,8 +124,13 @@ def evaluate_config_a(
                 executed = True
                 metrics.executed_count += 1
                 result_match = compare_results(exec_res.rows, exp_res)
+                strict_match = compare_results(
+                    exec_res.rows, exp_res, allow_column_subset=False
+                )
                 if result_match:
                     metrics.correct_executions += 1
+                if strict_match:
+                    metrics.strict_matches += 1
 
                 # Check if the query satisfied rules
                 if rules:
@@ -154,6 +160,7 @@ def evaluate_config_a(
             "candidate_sql": sql,
             "executed": executed,
             "result_match": result_match,
+            "strict_match": strict_match,
             "rule_compliant": is_compliant,
             "latency_ms": round(elapsed_ms, 2),
             "error": err,
@@ -191,6 +198,7 @@ def evaluate_config_b(
         t0 = time.perf_counter()
         executed = False
         result_match = False
+        strict_match = False
         is_compliant = False
         err = None
 
@@ -228,8 +236,13 @@ def evaluate_config_b(
                     executed = True
                     metrics.executed_count += 1
                     result_match = compare_results(exec_res.rows, exp_res)
+                    strict_match = compare_results(
+                        exec_res.rows, exp_res, allow_column_subset=False
+                    )
                     if result_match:
                         metrics.correct_executions += 1
+                    if strict_match:
+                        metrics.strict_matches += 1
 
                     if rules:
                         audit = rule_auditor.audit(
@@ -264,6 +277,7 @@ def evaluate_config_b(
             "candidate_sql": sql,
             "executed": executed,
             "result_match": result_match,
+            "strict_match": strict_match,
             "rule_compliant": is_compliant,
             "latency_ms": round(elapsed_ms, 2),
             "error": err,
@@ -332,6 +346,7 @@ def evaluate_config_c(
                 "revisions_attempted": 0,
                 "executed": False,
                 "result_match": False,
+                "strict_match": False,
                 "rule_compliant": False,
                 "blocked_fail_closed": False,
                 "latency_ms": round(elapsed_ms, 2),
@@ -343,6 +358,7 @@ def evaluate_config_c(
         metrics.total_latency_ms += elapsed_ms
 
         result_match = False
+        strict_match = False
         is_compliant = False
 
         # Track revision loop statistics
@@ -356,8 +372,13 @@ def evaluate_config_c(
         if res.executed and res.execution_result and res.execution_result.success:
             metrics.executed_count += 1
             result_match = compare_results(res.execution_result.rows, exp_res)
+            strict_match = compare_results(
+                res.execution_result.rows, exp_res, allow_column_subset=False
+            )
             if result_match:
                 metrics.correct_executions += 1
+            if strict_match:
+                metrics.strict_matches += 1
             if bool(rule_ids) or cat in ("metric_query", "rule_trap"):
                 rules = [pipeline.bundle.get(r) for r in rule_ids if pipeline.bundle.get(r)]
                 if rules and res.final_sql:
@@ -396,6 +417,7 @@ def evaluate_config_c(
             "revisions_attempted": res.revisions_attempted,
             "executed": res.executed,
             "result_match": result_match,
+            "strict_match": strict_match,
             "rule_compliant": is_compliant,
             "blocked_fail_closed": (cat == "rule_trap" and not res.executed),
             "latency_ms": round(elapsed_ms, 2),
@@ -541,6 +563,9 @@ def run_benchmark(
     print("-" * 106)
     metrics_display = [
         ("Execution Accuracy", "Execution Accuracy"),
+        ("Strict Execution Accuracy", "Strict Execution Accuracy"),
+        ("Result Matches (Normal)", "result_match"),
+        ("Strict Matches (Exact)", "strict_match"),
         ("Rule Compliance Rate", "Rule Compliance Rate"),
         ("Unsafe Rejection Rate", "Unsafe Rejection Rate"),
         ("False Rejection Rate", "False Rejection Rate"),
@@ -548,9 +573,9 @@ def run_benchmark(
         ("Avg Latency (ms)", "Avg Latency (ms)"),
     ]
     for label, key in metrics_display:
-        va = summary_table["Config A: Baseline"].get(key, "N/A")
-        vb = summary_table["Config B: Baseline + Rules"].get(key, "N/A")
-        vc = summary_table["Config C: Proposed Auditor"].get(key, "N/A")
+        va = str(summary_table["Config A: Baseline"].get(key, "N/A"))
+        vb = str(summary_table["Config B: Baseline + Rules"].get(key, "N/A"))
+        vc = str(summary_table["Config C: Proposed Auditor"].get(key, "N/A"))
         print(f"{label:<28} | {va:<20} | {vb:<24} | {vc:<26}")
     print("====================================================================================================")
     print(f"Revision Effectiveness (Config C): {res_c.successful_revisions}/{res_c.initial_violations} violations repaired ({res_c.revision_success_rate}%), {res_c.persistent_violations} persistent violations blocked fail-closed.")

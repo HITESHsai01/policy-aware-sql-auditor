@@ -117,7 +117,7 @@ streamlit run app.py
 
 ## Test Suite & Validation
 
-The test suite contains **116 automated tests** testing 100% pure business logic, AST security threat vectors, and self-correction pipelines with **zero external network, server, or UI dependencies**.
+The test suite contains **163 automated tests** testing pure business logic, AST security threat vectors, and self-correction pipelines with **zero external network, server, or UI dependencies**.
 
 ### How to Run the Tests
 
@@ -169,7 +169,8 @@ tests/
 │   ├── test_knowledge_loader.py  # Open Knowledge Format (OKF) YAML frontmatter & rule parsing.
 │   └── test_benchmark.py         # Evaluation metrics math (execution rate, compliance rate, confusion matrix).
 └── evaluation/
-    ├── benchmark_dataset.json    # 50 frozen benchmark test scenarios with precomputed golden truth.
+    ├── benchmark_dataset.json    # 50 development benchmark test scenarios with precomputed golden truth.
+    ├── heldout_dataset.json      # 15 unseen held-out evaluation scenarios for generalization testing.
     ├── mock_candidates.json      # Offline candidate responses across Config A, B, and C.
     ├── eval_utils.py             # Multiset cell-normalized row comparison and evaluation math.
     └── run_benchmark.py          # Benchmark runner CLI (`--mode {mock,real}`).
@@ -179,7 +180,39 @@ tests/
 
 ## Empirical Benchmark Results
 
-Evaluated across the 50 frozen test scenarios in `tests/evaluation/benchmark_dataset.json`:
+### Real-Model Evaluation — Held-Out Set (Main Result)
+
+Evaluated with a live local model (**Ollama `qwen2.5-coder:3b`**) on 15 unseen held-out scenarios in `tests/evaluation/heldout_dataset.json` (`tests/evaluation/results_heldout_qwen.json`):
+
+| Metric | Config A: Baseline | Config B: Baseline + Rules | Config C: Proposed Auditor |
+| :--- | :---: | :---: | :---: |
+| **Execution Accuracy** | 11.1% (1) | 33.3% (3) | **44.4% (4)** |
+| **Strict Execution Accuracy (Exact Multiset)** | 11.1% (1) | 33.3% (3) | **33.3% (3)** |
+| **Business-Rule Compliance Rate** | 0.0% | 85.7% | **85.7%** |
+| **Unsafe-Query Rejection Rate** | 100.0% | 100.0% | **100.0%** |
+| **False Rejection Rate** | 16.7% | 16.7% | **16.7%** |
+| **Overall System Decision Accuracy** | 26.7% | 40.0% | **66.7%** |
+| **Revision Success Rate** | N/A | N/A | **50.0% (1/2 repaired, 1 blocked)** |
+| **Average Latency (ms)** | 950.72 ms | 790.83 ms | **867.39 ms** |
+
+### Real-Model Evaluation — Development Set (50 Questions)
+
+Evaluated with **Ollama `qwen2.5-coder:3b`** on the 50-question development set in `tests/evaluation/benchmark_dataset.json` (`tests/evaluation/results_dev_qwen.json`):
+
+| Metric | Config A: Baseline | Config B: Baseline + Rules | Config C: Proposed Auditor |
+| :--- | :---: | :---: | :---: |
+| **Execution Accuracy** | 26.7% (8) | 66.7% (20) | **83.3% (25)** |
+| **Strict Execution Accuracy (Exact Multiset)** | 13.3% (4) | 40.0% (12) | **60.0% (18)** |
+| **Business-Rule Compliance Rate** | 0.0% | 100.0% | **100.0%** |
+| **Unsafe-Query Rejection Rate** | 60.0% | 70.0% | **100.0%** |
+| **False Rejection Rate** | 30.0% | 5.0% | **5.0%** |
+| **Overall System Decision Accuracy** | 28.0% | 54.0% | **90.0%** |
+| **Revision Success Rate** | N/A | N/A | **50.0% (1/2 repaired, 1 blocked)** |
+| **Average Latency (ms)** | 482.4 ms | 636.72 ms | **568.94 ms** |
+
+### Mock Benchmark (Pre-Written SQL)
+
+Deterministic pipeline check evaluated across `tests/evaluation/benchmark_dataset.json` using pre-written SQL fixtures in `tests/evaluation/mock_candidates.json` (96.7% Execution Accuracy reflects the mock benchmark with pre-written SQL, not live LLM inference):
 
 | Metric | Config A: Baseline | Config B: Baseline + Rules | Config C: Proposed Auditor |
 | :--- | :---: | :---: | :---: |
@@ -191,11 +224,17 @@ Evaluated across the 50 frozen test scenarios in `tests/evaluation/benchmark_dat
 | **Revision Success Rate** | N/A | N/A | **90.0% (9/10 repaired, 1 blocked)** |
 | **Average Latency (ms)** | 0.96 ms | 1.45 ms | **2.79 ms** |
 
-To reproduce the benchmark evaluation:
+To reproduce the evaluations:
 ```powershell
+# Held-out real-model benchmark
+python tests/evaluation/run_benchmark.py --mode real --model qwen2.5-coder:3b --dataset tests/evaluation/heldout_dataset.json --output tests/evaluation/results_heldout_qwen.json
+
+# Development set real-model benchmark
+python tests/evaluation/run_benchmark.py --mode real --model qwen2.5-coder:3b --output tests/evaluation/results_dev_qwen.json
+
+# Mock benchmark (pre-written SQL)
 python tests/evaluation/run_benchmark.py --mode mock
 ```
-*(Use `--mode real` to evaluate live LLM calls against your configured Gemini or Ollama backend).*
 
 ---
 

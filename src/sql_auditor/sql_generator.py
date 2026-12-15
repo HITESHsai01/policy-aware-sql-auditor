@@ -14,6 +14,7 @@ Interfaces with pluggable model backends:
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 import json
 import os
 import re
@@ -438,9 +439,28 @@ class SQLGenerator:
                                     f"  - MUST filter: {rf.column} within the target fiscal year boundaries (Jan 1 to Dec 31)."
                                 )
                     elif rf.type == "relative_date_range":
-                        lines.append(
-                            f"  - MUST filter: {rf.column} within trailing {rf.window_days or 90} days."
-                        )
+                        window_days = rf.window_days or 90
+                        ref_raw = context.get("reference_date")
+                        ref_dt: Optional[date] = None
+                        if isinstance(ref_raw, datetime):
+                            ref_dt = ref_raw.date()
+                        elif isinstance(ref_raw, date):
+                            ref_dt = ref_raw
+                        elif isinstance(ref_raw, str) and ref_raw.strip():
+                            try:
+                                ref_dt = date.fromisoformat(ref_raw.strip())
+                            except ValueError:
+                                ref_dt = None
+
+                        if ref_dt is not None:
+                            cutoff = (ref_dt - timedelta(days=window_days)).isoformat()
+                            lines.append(
+                                f"  - MUST filter: {rf.column} >= '{cutoff}' (reference date {ref_dt.isoformat()})"
+                            )
+                        else:
+                            lines.append(
+                                f"  - MUST filter: {rf.column} within trailing {window_days} days."
+                            )
                     elif rf.operator == "=" and rf.value is not None:
                         lines.append(f"  - MUST filter: {rf.column} = '{rf.value}'")
                 for fs in r.forbidden_substitutes:

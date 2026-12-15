@@ -29,4 +29,7 @@ Establishes standardized calendar boundaries for all fiscal year reporting.
 ## Rules
 - The fiscal year $Y$ begins on `$Y-01-01` and ends on `$Y-12-31`.
 - Any multi-year spend aggregation must partition or filter by fiscal year boundaries explicitly.
+### Schema Note
+- There is no `fiscal_years` table. A fiscal year is the calendar year of a date column: use `strftime('%Y', expenses.expense_date)` for expenses, and `budgets.fiscal_year` for budgets.
+- To rank or group per fiscal year, group by that expression. Do not join a separate year table.
 

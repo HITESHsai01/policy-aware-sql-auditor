@@ -228,11 +228,39 @@ def test_build_prompt_surfaces_okf_bodies_and_hides_reference_date(schema, bundl
         rules=rules,
         context={"reference_date": "2025-03-31", "fiscal_year": 2025},
     )
-    assert "orders.order_date >= '2025-01-01'" in prompt
+    assert "MUST filter: orders.order_date >= '2024-12-31' (reference date 2025-03-31)" in prompt
+    assert "2025-01-01" not in prompt
     assert "TABLE & DOMAIN NOTES" in prompt
     assert "Legal & Compliance" in prompt
-    assert "reference_date" in prompt  # mentioned in SQL Implementation Rule warning
     assert "Context parameters: {\"fiscal_year\": 2025}" in prompt
+
+
+def test_build_prompt_relative_date_range_with_and_without_reference_date(schema, bundle):
+    backend = MockGeneratorBackend()
+    generator = SQLGenerator(backend=backend, schema=schema)
+
+    active_rule = bundle.get("metric.active_customer")
+    assert active_rule is not None
+
+    # With explicit reference_date in context, cutoff date is derived dynamically
+    prompt_with_ref = generator.build_prompt(
+        question="List active customers.",
+        rules=[active_rule],
+        context={"reference_date": "2025-03-31"},
+    )
+    assert (
+        "MUST filter: orders.order_date >= '2024-12-31' (reference date 2025-03-31)"
+        in prompt_with_ref
+    )
+
+    # Without reference_date in context, keep the generic trailing-days wording
+    prompt_without_ref = generator.build_prompt(
+        question="List active customers.",
+        rules=[active_rule],
+        context={},
+    )
+    assert "MUST filter: orders.order_date within trailing 90 days." in prompt_without_ref
+    assert "(reference date" not in prompt_without_ref
 
 
 

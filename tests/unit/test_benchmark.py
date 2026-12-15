@@ -129,6 +129,28 @@ class TestResultComparison:
         narrow_expected = [[1, "Alice", "alice@example.com"]]
         assert compare_results(full_rows, narrow_expected) is True
 
+        # Order-independent bipartite matching across rows (and columns)
+        expected_shared = [["Engineering", 450000.0], ["Marketing", 450000.0]]
+        assert compare_results([[450000.0], ["Engineering", 450000.0]], expected_shared) is True
+        assert compare_results([["Engineering", 450000.0], [450000.0]], expected_shared) is True
+
+        # Strict mode rejects subset/superset matches while keeping multiset row-order match
+        assert compare_results([{"name": "Engineering"}, {"name": "Marketing"}], expected, allow_column_subset=False) is False
+        assert compare_results([[2, "Marketing"], [1, "Engineering"]], expected, allow_column_subset=False) is True
+
+    def test_column_subset_rejects_wrong_answers(self):
+        # Wrong answer 1: duplicate column value masking a missing distinct value in the same row
+        assert compare_results([[100.0, 100.0]], [[100.0, 200.0]]) is False
+
+        # Wrong answer 2: duplicate row values when expected requires two distinct rows
+        assert compare_results(
+            [{"name": "Engineering"}, {"name": "Engineering"}],
+            [[1, "Engineering"], [2, "Marketing"]],
+        ) is False
+
+        # Wrong answer 3: differing value on same row even when another column matches
+        assert compare_results([[1, "Marketing"]], [[1, "Engineering"]]) is False
+
 
 class TestEvalMetricsZeroDivision:
     """Verifies that all metric calculations handle zero denominators safely without exceptions."""
@@ -145,6 +167,9 @@ class TestEvalMetricsZeroDivision:
 
         summary = m.to_summary_dict()
         assert summary["Execution Accuracy"] == "0.0%"
+        assert summary["Strict Execution Accuracy"] == "0.0%"
+        assert summary["result_match"] == 0
+        assert summary["strict_match"] == 0
         assert "Revision Success Rate" not in summary
 
     def test_populated_metrics_calculation(self):
@@ -153,6 +178,7 @@ class TestEvalMetricsZeroDivision:
             total_queries=50,
             executable_queries=30,
             correct_executions=29,
+            strict_matches=25,
             rule_queries=21,
             rule_compliant_count=21,
             unsafe_queries=10,
@@ -165,11 +191,15 @@ class TestEvalMetricsZeroDivision:
             total_latency_ms=100.0,
         )
         assert m.execution_accuracy == 96.7
+        assert m.strict_execution_accuracy == 83.3
         assert m.rule_compliance_rate == 100.0
         assert m.unsafe_rejection_rate == 100.0
         assert m.false_rejection_rate == 0.0
         assert m.revision_success_rate == 90.0
         assert m.avg_latency_ms == 2.0
+        summary = m.to_summary_dict()
+        assert summary["result_match"] == 29
+        assert summary["strict_match"] == 25
 
 
 class TestMockCandidatesIndependence:
@@ -212,6 +242,9 @@ class TestHarnessExecution:
         assert "Config A: Baseline" in results["summary"]
         assert "Config B: Baseline + Rules" in results["summary"]
         assert "Config C: Proposed Auditor" in results["summary"]
+        assert "strict_match" in results["summary"]["Config C: Proposed Auditor"]
+        assert "result_match" in results["summary"]["Config C: Proposed Auditor"]
+        assert "strict_match" in results["itemized_details"]["config_c"][0]
         assert "revision_effectiveness" in results
 
     def test_evaluate_config_a_and_b_with_generator(self):
