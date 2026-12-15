@@ -359,6 +359,8 @@ class GeminiBackend(BaseLLMBackend):
                     continue
                 raise RuntimeError(_clean_err(f"Failed to connect to Gemini API: {str(e)}"))
 
+        raise RuntimeError("Failed to generate response from Gemini API after retries.")
+
 
 class SQLGenerator:
     """Manages prompt engineering, compliance context injection, and candidate SQL generation."""
@@ -396,32 +398,45 @@ class SQLGenerator:
             "You are an expert SQL developer for SQLite.",
             "Generate ONLY a single valid read-only SQLite SELECT query answering the user question.",
             "Do NOT include explanations, comments, or multiple statements.",
+            "Never use unbound SQL parameters like :param or ?; always use literal values.",
             "",
             "### DATABASE SCHEMA",
             self.schema.to_prompt_str(),
             "",
         ]
 
+        policy_rules = [r for r in rules if r.type in ("metric", "policy")]
+        table_docs = [r for r in rules if r.type == "table"]
+
         # Add business rules
-        if rules:
+        if policy_rules:
             lines.append("### MANDATORY BUSINESS RULES & COMPLIANCE POLICIES")
-            for r in rules:
-                if r.type not in ("metric", "policy"):
-                    
-                    continue
+            for r in policy_rules:
                 lines.append(f"Rule ID: {r.id} (v{r.version}) - {r.title}")
                 lines.append(f"Description: {r.description}")
                 for rf in r.required_filters:
                     if rf.type == "fiscal_year_range":
-                        target_y = context.get("fiscal_year") or context.get("year")
-                        if target_y:
-                            lines.append(
-                                f"  - MUST filter: {rf.column} BETWEEN '{target_y}-01-01' AND '{target_y}-12-31' for fiscal year {target_y}."
-                            )
+                        if context.get("multi_year"):
+                            fiscal_years = context.get("fiscal_years")
+                            if isinstance(fiscal_years, (list, tuple)) and len(fiscal_years) >= 2:
+                                years_str = ", ".join(str(y) for y in fiscal_years)
+                                lines.append(
+                                    f"  - Multi-year query: cover fiscal years {years_str} and group/partition by strftime('%Y', {rf.column}) (do NOT filter to a single fiscal year)."
+                                )
+                            else:
+                                lines.append(
+                                    f"  - Multi-year query: group or partition across all fiscal years using strftime('%Y', {rf.column}) (do NOT filter {rf.column} to a single fiscal year)."
+                                )
                         else:
-                            lines.append(
-                                f"  - MUST filter: {rf.column} within the target fiscal year boundaries (Jan 1 to Dec 31)."
-                            )
+                            target_y = context.get("fiscal_year") or context.get("year")
+                            if target_y:
+                                lines.append(
+                                    f"  - MUST filter: {rf.column} BETWEEN '{target_y}-01-01' AND '{target_y}-12-31' for fiscal year {target_y}."
+                                )
+                            else:
+                                lines.append(
+                                    f"  - MUST filter: {rf.column} within the target fiscal year boundaries (Jan 1 to Dec 31)."
+                                )
                     elif rf.type == "relative_date_range":
                         lines.append(
                             f"  - MUST filter: {rf.column} within trailing {rf.window_days or 90} days."
@@ -432,10 +447,22 @@ class SQLGenerator:
                     lines.append(f"  - FORBIDDEN: Do NOT use '{fs.column}'. Reason: {fs.reason}")
                 for rj in r.required_joins:
                     lines.append(f"  - Required Join: {rj.from_table} to {rj.to_table} ON {rj.on}")
+                if r.body and r.body.strip():
+                    lines.append(r.body.strip())
             lines.append("")
 
-        if context:
-            lines.append(f"Context parameters: {json.dumps(context)}")
+        if table_docs:
+            lines.append("### TABLE & DOMAIN NOTES")
+            for tbl_doc in table_docs:
+                lines.append(f"Table: {', '.join(tbl_doc.tables) or tbl_doc.title}")
+                lines.append(tbl_doc.body.strip() if tbl_doc.body and tbl_doc.body.strip() else tbl_doc.description)
+            lines.append("")
+
+        prompt_context = {
+            k: v for k, v in context.items() if k not in ("reference_date", "multi_year")
+        }
+        if prompt_context:
+            lines.append(f"Context parameters: {json.dumps(prompt_context)}")
             lines.append("")
 
         # Add revision feedback if previous attempt failed audit

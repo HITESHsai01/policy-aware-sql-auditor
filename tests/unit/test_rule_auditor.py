@@ -442,6 +442,59 @@ def test_audit_passes_valid_relative_date_window(auditor, bundle, valid_rel_date
     assert res.is_compliant is True
 
 
+def test_audit_passes_snapshot_date_with_benchmark_reference_date(auditor, bundle):
+    active_rule = bundle.get("metric.active_customer")
+    assert active_rule is not None
+    sql = """
+        SELECT COUNT(DISTINCT customers.id)
+        FROM customers
+        JOIN orders ON customers.id = orders.customer_id
+        WHERE orders.status = 'completed'
+          AND orders.order_date >= '2025-01-01';
+    """
+    res = auditor.audit(sql, rules=[active_rule], context={"reference_date": "2025-03-31"})
+    assert res.status == AuditStatus.PASS
+    assert res.is_compliant is True
+
+
+def test_audit_multi_year_dense_rank_cte_requires_approved_status(auditor, bundle):
+    rules = [bundle.get("metric.departmental_spend"), bundle.get("policy.fiscal_year")]
+
+    valid_cte = """
+        WITH ranked AS (
+            SELECT
+                strftime('%Y', e.expense_date) AS fiscal_year,
+                d.name AS department_name,
+                SUM(e.amount) AS total_spend,
+                DENSE_RANK() OVER (
+                    PARTITION BY strftime('%Y', e.expense_date)
+                    ORDER BY SUM(e.amount) DESC
+                ) AS rnk
+            FROM departments d
+            JOIN expenses e ON d.id = e.department_id
+            WHERE e.status = 'approved'
+            GROUP BY fiscal_year, d.name
+        )
+        SELECT * FROM ranked WHERE rnk <= 2;
+    """
+    res = auditor.audit(valid_cte, rules=rules, context={"multi_year": True})
+    assert res.status == AuditStatus.PASS, f"Unexpected violations: {res.violations}"
+    assert res.is_compliant is True
+
+    # Removing status = 'approved' inside CTE must still fail
+    unapproved_cte = valid_cte.replace("WHERE e.status = 'approved'", "WHERE 1 = 1")
+    res_bad = auditor.audit(unapproved_cte, rules=rules, context={"multi_year": True})
+    assert res_bad.status == AuditStatus.FAIL
+    assert any("expenses.status = 'approved'" in v.message for v in res_bad.violations)
+
+    # Multi-year grouping must NOT bypass an explicit single-year constraint
+    res_single_year = auditor.audit(valid_cte, rules=rules, context={"fiscal_year": 2024})
+    assert res_single_year.status == AuditStatus.FAIL
+    assert any(v.violation_type == "MISSING_DATE_BOUNDS" for v in res_single_year.violations)
+
+
+
+
 
 
 

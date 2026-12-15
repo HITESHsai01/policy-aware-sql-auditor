@@ -218,5 +218,23 @@ def test_ollama_backend_generate_passes_bounded_options(monkeypatch):
     }
 
 
+def test_build_prompt_surfaces_okf_bodies_and_hides_reference_date(schema, bundle):
+    backend = MockGeneratorBackend()
+    generator = SQLGenerator(backend=backend, schema=schema)
+
+    rules = [bundle.get("metric.active_customer"), bundle.get("table.departments")]
+    prompt = generator.build_prompt(
+        question="Count active customers.",
+        rules=rules,
+        context={"reference_date": "2025-03-31", "fiscal_year": 2025},
+    )
+    assert "orders.order_date >= '2025-01-01'" in prompt
+    assert "TABLE & DOMAIN NOTES" in prompt
+    assert "Legal & Compliance" in prompt
+    assert "reference_date" in prompt  # mentioned in SQL Implementation Rule warning
+    assert "Context parameters: {\"fiscal_year\": 2025}" in prompt
+
+
+
 
 

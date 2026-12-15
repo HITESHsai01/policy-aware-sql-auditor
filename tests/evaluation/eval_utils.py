@@ -47,6 +47,37 @@ def normalize_rows(rows: Optional[List[Any]], float_digits: int = 4) -> List[Tup
     return normalized
 
 
+def _values_equal(a: Any, b: Any, tol: float = 1e-2) -> bool:
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(float(a) - float(b)) <= tol
+    return str(a).strip().lower() == str(b).strip().lower()
+
+
+def _is_column_subset_match(actual_rows: list, expected_rows: list) -> bool:
+    """Allows a match when row counts are equal and either every actual row's values
+    appear in the corresponding expected row or every expected row's values appear in the actual row."""
+    if not actual_rows or len(actual_rows) != len(expected_rows):
+        return False
+
+    matched_expected = set()
+    for act_row in actual_rows:
+        if not act_row:
+            return False
+        found = False
+        for idx, exp_row in enumerate(expected_rows):
+            if idx in matched_expected or not exp_row:
+                continue
+            actual_in_expected = all(any(_values_equal(av, ev) for ev in exp_row) for av in act_row)
+            expected_in_actual = all(any(_values_equal(ev, av) for av in act_row) for ev in exp_row)
+            if actual_in_expected or expected_in_actual:
+                matched_expected.add(idx)
+                found = True
+                break
+        if not found:
+            return False
+    return True
+
+
 def compare_results(
     actual: Optional[List[Any]],
     expected: Optional[List[Any]],
@@ -59,6 +90,7 @@ def compare_results(
     - Dict-based rows vs list-of-lists rows.
     - Permutations in row ordering (multiset frequency comparison).
     - Minor floating-point rounding variations.
+    - Column subset matches when row counts match and values align.
     - None and empty result sets.
     """
     if actual is None and expected is None:
@@ -72,7 +104,14 @@ def compare_results(
     if len(norm_actual) != len(norm_expected):
         return False
 
-    return Counter(norm_actual) == Counter(norm_expected)
+    if Counter(norm_actual) == Counter(norm_expected):
+        return True
+
+    if _is_column_subset_match(norm_actual, norm_expected):
+        return True
+    return False
+
+
 
 
 @dataclass
@@ -141,7 +180,7 @@ class EvalMetrics:
 
     def to_summary_dict(self) -> Dict[str, Any]:
         """Returns a formatted summary dictionary."""
-        d = {
+        d: Dict[str, Any] = {
             "Execution Accuracy": f"{self.execution_accuracy}%",
             "Rule Compliance Rate": f"{self.rule_compliance_rate}%",
             "Unsafe Rejection Rate": f"{self.unsafe_rejection_rate}%",

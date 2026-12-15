@@ -147,3 +147,117 @@ def test_ambiguous_question_early_exit(setup_pipeline):
     assert res.clarification_prompt is not None
     assert len(backend.call_history) == 0  # LLM generator was never invoked!
 
+
+def test_revision_loop_fixes_aliased_qualifier_mismatch(setup_pipeline):
+    """
+    Scenario 5: Query uses original table name ('departments.name') after aliasing (`departments AS T2`).
+    Guardrail emits recoverable 'Unknown column qualifier' error and revision loop repairs it.
+    """
+    schema, bundle, executor = setup_pipeline
+
+    class QualifierRevisionBackend:
+        def __init__(self):
+            self.calls = 0
+
+        @property
+        def model_name(self) -> str:
+            return "mock-qualifier-fix"
+
+        def generate(self, prompt: str) -> str:
+            self.calls += 1
+            if "failed schema validation" in prompt.lower():
+                return "```sql\nSELECT T2.name FROM departments AS T2;\n```"
+            return "```sql\nSELECT departments.name FROM departments AS T2;\n```"
+
+    from sql_auditor.sql_generator import BaseLLMBackend
+
+    class _TypedBackend(QualifierRevisionBackend, BaseLLMBackend):
+        pass
+
+    generator = SQLGenerator(backend=_TypedBackend(), schema=schema)
+    pipeline = AuditorPipeline(
+        schema=schema,
+        bundle=bundle,
+        generator=generator,
+        executor=executor,
+    )
+
+    res = pipeline.run("List all departments.", max_revisions=1)
+
+    assert res.executed is True
+    assert res.revisions_attempted == 1
+    assert res.final_sql is not None
+    assert "t2.name" in res.final_sql.lower()
+    assert res.execution_result is not None
+    assert len(res.execution_result.rows) == 5
+
+
+def test_revision_loop_fixes_window_function_execution_error(setup_pipeline):
+    """
+    Scenario 6: Multi-year DENSE_RANK query initially puts window function in HAVING/WHERE,
+    passing AST & policy checks but failing in SQLite. Pipeline routes execution error
+    back into the revision loop with CTE guidance, and overrides sidebar default fiscal_year=2026.
+    """
+    schema, bundle, executor = setup_pipeline
+    from sql_auditor.sql_generator import BaseLLMBackend
+
+    class WindowRevisionBackend(BaseLLMBackend):
+        def __init__(self):
+            self.prompts = []
+
+        @property
+        def model_name(self) -> str:
+            return "mock-window-fix"
+
+        def generate(self, prompt: str) -> str:
+            self.prompts.append(prompt)
+            if "cte (`with ranked as" in prompt.lower():
+                return (
+                    "```sql\n"
+                    "WITH ranked AS (\n"
+                    "    SELECT strftime('%Y', e.expense_date) AS fiscal_year, d.name AS department_name, "
+                    "SUM(e.amount) AS total_spend, "
+                    "DENSE_RANK() OVER (PARTITION BY strftime('%Y', e.expense_date) ORDER BY SUM(e.amount) DESC) AS rnk\n"
+                    "    FROM departments d JOIN expenses e ON d.id = e.department_id\n"
+                    "    WHERE e.status = 'approved'\n"
+                    "    GROUP BY fiscal_year, d.name\n"
+                    ")\n"
+                    "SELECT fiscal_year, department_name, total_spend, rnk FROM ranked WHERE rnk <= 2;\n"
+                    "```"
+                )
+            return (
+                "```sql\n"
+                "SELECT strftime('%Y', e.expense_date) AS fiscal_year, d.name, SUM(e.amount) AS total_spend, "
+                "DENSE_RANK() OVER (PARTITION BY strftime('%Y', e.expense_date) ORDER BY SUM(e.amount) DESC) AS rnk\n"
+                "FROM departments d JOIN expenses e ON d.id = e.department_id\n"
+                "WHERE e.status = 'approved'\n"
+                "GROUP BY fiscal_year, d.name\n"
+                "HAVING DENSE_RANK() OVER (PARTITION BY strftime('%Y', e.expense_date) ORDER BY SUM(e.amount) DESC) <= 2;\n"
+                "```"
+            )
+
+    backend = WindowRevisionBackend()
+    generator = SQLGenerator(backend=backend, schema=schema)
+    pipeline = AuditorPipeline(
+        schema=schema,
+        bundle=bundle,
+        generator=generator,
+        executor=executor,
+    )
+
+    res = pipeline.run(
+        "Using dense rank, find the top 2 highest-spending departments for each fiscal year.",
+        context={"fiscal_year": 2026},
+        max_revisions=2,
+    )
+
+    assert res.executed is True, f"Pipeline failed: {res.error_message}"
+    assert res.revisions_attempted == 1
+    assert "2026-01-01" not in backend.prompts[0]
+    assert res.execution_result is not None
+    assert len(res.execution_result.rows) > 0
+    years_returned = {r["fiscal_year"] for r in res.execution_result.rows}
+    assert len(years_returned) >= 2
+
+
+

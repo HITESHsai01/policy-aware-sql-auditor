@@ -37,3 +37,7 @@ columns:
 
 Customer profile records. Warning: `is_active` column is unverified legacy data; see `metric.active_customer`.
 
+### Query Guidance
+- `SELECT COUNT(*) FROM customers` should **NOT** add `WHERE is_active = 1` when asked for total registered customers.
+- Only apply activity filters (using `metric.active_customer`, never `customers.is_active`) when the user explicitly asks for `"active"` customers.
+

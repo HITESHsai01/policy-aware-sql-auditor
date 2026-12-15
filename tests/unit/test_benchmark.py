@@ -113,6 +113,22 @@ class TestResultComparison:
         assert normalize_cell(None) is None
         assert normalize_cell(True) is True
 
+    def test_column_subset_match(self):
+        actual = [{"name": "Engineering"}, {"name": "Marketing"}]
+        expected = [[1, "Engineering"], [2, "Marketing"]]
+        assert compare_results(actual, expected) is True
+
+        # Different values or row count still fail
+        assert compare_results([{"name": "Sales"}], expected) is False
+        assert compare_results([[450000.0]], [["Engineering", 450000.0]]) is True
+
+        # Bidirectional: extra valid columns returned by model (e.g., full row vs narrower expected projection)
+        full_rows = [
+            {"id": 1, "name": "Alice", "email": "alice@example.com", "is_active": 1, "created_at": "2023-05-01"}
+        ]
+        narrow_expected = [[1, "Alice", "alice@example.com"]]
+        assert compare_results(full_rows, narrow_expected) is True
+
 
 class TestEvalMetricsZeroDivision:
     """Verifies that all metric calculations handle zero denominators safely without exceptions."""

@@ -397,7 +397,7 @@ class RuleAuditor:
 
         return None
 
-    def _is_year_extraction_expr(self, node: exp.Expression) -> bool:
+    def _is_year_extraction_expr(self, node: Union[exp.Expression, exp.Expr]) -> bool:
         """Checks whether an AST node extracts a 4-digit calendar year from a column."""
         if isinstance(node, exp.Year):
             return True
@@ -732,6 +732,64 @@ class RuleAuditor:
 
         return False
 
+    def _expr_extracts_target_year(
+        self,
+        expr: Optional[Union[exp.Expression, exp.Expr]],
+        scope_alias_map: Dict[str, str],
+        canonical_target_col: str,
+    ) -> bool:
+        """Returns True if expr extracts the 4-digit calendar year from canonical_target_col."""
+        if expr is None:
+            return False
+        for node in expr.walk():
+            if self._is_year_extraction_expr(node):
+                for inner in node.walk():
+                    if isinstance(inner, exp.Column):
+                        resolved = self._resolve_col_string(inner, scope_alias_map)
+                        if self._cond_matches_column({"column": resolved}, canonical_target_col):
+                            return True
+        return False
+
+    def _scope_groups_by_fiscal_year(
+        self,
+        scope: Scope,
+        scope_alias_map: Dict[str, str],
+        canonical_target_col: str,
+    ) -> bool:
+        """Returns True if scope groups or window-partitions by the year of canonical_target_col."""
+        expr = scope.expression
+        if not isinstance(expr, exp.Select):
+            return False
+
+        year_aliases: Set[str] = set()
+        for proj in expr.expressions:
+            if isinstance(proj, exp.Alias) and proj.alias:
+                if self._expr_extracts_target_year(proj.this, scope_alias_map, canonical_target_col):
+                    year_aliases.add(proj.alias.lower())
+
+        def _matches_year_grouping(node: Optional[Union[exp.Expression, exp.Expr]]) -> bool:
+            if node is None:
+                return False
+            if self._expr_extracts_target_year(node, scope_alias_map, canonical_target_col):
+                return True
+            if isinstance(node, exp.Column) and not node.table and node.name.lower() in year_aliases:
+                return True
+            return False
+
+        group_node = expr.args.get("group")
+        if isinstance(group_node, exp.Group):
+            if any(_matches_year_grouping(g) for g in group_node.expressions):
+                return True
+
+        for win in expr.find_all(exp.Window):
+            if win.find_ancestor(exp.Select) is not expr:
+                continue
+            for part_expr in win.args.get("partition_by") or []:
+                if _matches_year_grouping(part_expr):
+                    return True
+
+        return False
+
     def _resolve_reference_date(self, context: Dict[str, Any]) -> Optional[date]:
         """Resolves reference_date from context (date, datetime, or ISO YYYY-MM-DD), defaulting to today."""
         raw = context.get("reference_date")
@@ -846,21 +904,55 @@ class RuleAuditor:
 
         # 2. Fiscal Year Range
         elif rf.type == "fiscal_year_range":
-            raw_year = context.get("fiscal_year") or context.get("year")
+            is_multi_year = bool(context.get("multi_year"))
+            raw_year = None if is_multi_year else (context.get("fiscal_year") or context.get("year"))
             target_year = int(raw_year) if raw_year is not None else None
+            fiscal_years = context.get("fiscal_years")
             start_pattern, end_pattern = self._resolve_fiscal_year_patterns(rf, rules)
 
             if not matching_scopes:
                 has_date_filter = False
             else:
+                def _scope_satisfies_fiscal_or_multi_year(scope: Scope, s_alias: Dict[str, str]) -> bool:
+                    conds = self._extract_scope_where_conditions(scope, s_alias)
+                    if self._scope_satisfies_fiscal_year(
+                        conds, canonical_target_col, target_year, start_pattern, end_pattern
+                    ):
+                        return True
+                    if target_year is None and self._scope_groups_by_fiscal_year(
+                        scope, s_alias, canonical_target_col
+                    ):
+                        return True
+                    if is_multi_year and isinstance(fiscal_years, (list, tuple)) and len(fiscal_years) >= 2:
+                        years_sorted = sorted(int(y) for y in fiscal_years)
+                        s_str, _, _, _ = self._compute_fiscal_year_bounds(
+                            years_sorted[0], start_pattern, end_pattern
+                        )
+                        _, e_str, next_day, _ = self._compute_fiscal_year_bounds(
+                            years_sorted[-1], start_pattern, end_pattern
+                        )
+                        matching_conds = [
+                            c for c in conds if self._cond_matches_column(c, canonical_target_col)
+                        ]
+                        if any(
+                            c["type"] == "BETWEEN" and str(c.get("low")) == s_str and str(c.get("high")) == e_str
+                            for c in matching_conds
+                        ):
+                            return True
+                        has_lo = any(
+                            c["type"] == "GTE" and str(c.get("value")) == s_str for c in matching_conds
+                        )
+                        has_hi = any(
+                            (c["type"] == "LTE" and str(c.get("value")) == e_str)
+                            or (c["type"] == "LT" and str(c.get("value")) == next_day)
+                            for c in matching_conds
+                        )
+                        if has_lo and has_hi:
+                            return True
+                    return False
+
                 has_date_filter = all(
-                    self._scope_satisfies_fiscal_year(
-                        self._extract_scope_where_conditions(scope, s_alias),
-                        canonical_target_col,
-                        target_year,
-                        start_pattern,
-                        end_pattern,
-                    )
+                    _scope_satisfies_fiscal_or_multi_year(scope, s_alias)
                     for scope, s_alias in matching_scopes
                 )
 

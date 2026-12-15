@@ -160,3 +160,85 @@ def test_reject_malformed_syntax(schema):
     assert res.error_message is not None
     assert "parse" in res.error_message.lower() or "syntax" in res.error_message.lower()
 
+
+def test_valid_order_by_and_having_select_alias(schema):
+    sql = """
+        SELECT d.name, SUM(e.amount) AS total_spend
+        FROM departments d
+        JOIN expenses e ON d.id = e.department_id
+        WHERE e.status = 'approved'
+        GROUP BY d.name
+        HAVING total_spend > 0
+        ORDER BY total_spend DESC;
+    """
+    res = validate_sql(sql, schema=schema)
+    assert res.is_valid, f"Unexpected failure: {res.error_message}"
+
+    # UNION ORDER BY alias should also pass
+    union_sql = """
+        SELECT name AS dept_name FROM departments
+        UNION ALL
+        SELECT name AS dept_name FROM departments
+        ORDER BY dept_name;
+    """
+    res_union = validate_sql(union_sql, schema=schema)
+    assert res_union.is_valid, f"Unexpected union failure: {res_union.error_message}"
+
+    # Unknown columns aliased to themselves or used in WHERE must still be rejected
+    assert not validate_sql("SELECT secret_pin AS secret_pin FROM expenses;", schema=schema).is_valid
+    assert not validate_sql("SELECT 1 AS secret_pin FROM expenses WHERE secret_pin = 1;", schema=schema).is_valid
+
+
+def test_reject_aliased_table_original_qualifier(schema):
+    bad_sql = "SELECT departments.name FROM departments AS T2;"
+    res = validate_sql(bad_sql, schema=schema)
+    assert not res.is_valid
+    assert res.error_message is not None
+    assert "unknown column" in res.error_message.lower()
+    assert "t2.name" in res.error_message.lower()
+
+    good_sql = "SELECT T2.name FROM departments AS T2;"
+    res_good = validate_sql(good_sql, schema=schema)
+    assert res_good.is_valid, f"Unexpected failure: {res_good.error_message}"
+
+
+def test_valid_dense_rank_cte_query(schema):
+    sql = """
+        WITH ranked AS (
+            SELECT
+                strftime('%Y', e.expense_date) AS fiscal_year,
+                d.name AS department_name,
+                SUM(e.amount) AS total_spend,
+                DENSE_RANK() OVER (
+                    PARTITION BY strftime('%Y', e.expense_date)
+                    ORDER BY SUM(e.amount) DESC
+                ) AS rnk
+            FROM departments d
+            JOIN expenses e ON d.id = e.department_id
+            WHERE e.status = 'approved'
+            GROUP BY fiscal_year, d.name
+        )
+        SELECT * FROM ranked WHERE rnk <= 2;
+    """
+    res = validate_sql(sql, schema=schema)
+    assert res.is_valid, f"Unexpected failure: {res.error_message}"
+    assert "departments" in res.tables
+    assert "expenses" in res.tables
+
+    # Explicitly selecting projected CTE columns via alias should also pass
+    alias_sql = sql.replace(
+        "SELECT * FROM ranked WHERE rnk <= 2;",
+        "SELECT r.fiscal_year, r.department_name, r.total_spend, r.rnk FROM ranked r WHERE r.rnk <= 2 ORDER BY r.fiscal_year, r.rnk;",
+    )
+    res_alias = validate_sql(alias_sql, schema=schema)
+    assert res_alias.is_valid, f"Unexpected failure: {res_alias.error_message}"
+
+    # Non-existent column referenced on CTE must still be rejected
+    bad_cte_sql = sql.replace(
+        "SELECT * FROM ranked WHERE rnk <= 2;",
+        "SELECT secret_col FROM ranked WHERE rnk <= 2;",
+    )
+    assert not validate_sql(bad_cte_sql, schema=schema).is_valid
+
+
+
